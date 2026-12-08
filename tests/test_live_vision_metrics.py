@@ -1,6 +1,8 @@
 ﻿from types import SimpleNamespace
+import base64
 
 import phase_live
+import pytest
 
 
 def _landmark(x=0.5, y=0.5, visibility=1.0, presence=1.0):
@@ -71,13 +73,30 @@ def test_pose_posture_score_uses_shoulders_hips_and_head_alignment():
     assert tilted_score < score
 
 
-def test_expression_mapping_uses_blendshape_scores():
+def test_facial_blendshape_metrics_use_detected_coefficients():
     def cats(**scores):
         return [SimpleNamespace(category_name=name, score=value) for name, value in scores.items()]
 
-    smile, smile_conf = phase_live._map_expression(cats(mouthSmileLeft=.8, mouthSmileRight=.7))
-    tense, tense_conf = phase_live._map_expression(cats(browDownLeft=.7, browDownRight=.6))
-    neutral, neutral_conf = phase_live._map_expression(cats(mouthSmileLeft=.05, mouthSmileRight=.04))
-    assert smile == 'smile' and smile_conf > 0
-    assert tense == 'tense' and tense_conf > 0
-    assert neutral == 'neutral' and neutral_conf > 0
+    measured = phase_live._measure_facial_blendshapes(
+        cats(mouthSmileLeft=.8, mouthSmileRight=.7, jawOpen=.2)
+    )
+    assert measured['mouthSmileLeft'] == .8
+    assert measured['mouthSmileRight'] == .7
+    assert measured['jawOpen'] == .2
+    assert phase_live._measure_facial_blendshapes(cats(unknownCategory=.9)) is None
+
+
+def test_webcam_frame_with_no_landmarks_returns_unmeasured_result():
+    if not phase_live.OPENCV_AVAILABLE:
+        pytest.skip('OpenCV is unavailable in this environment')
+    image = phase_live.np.zeros((120, 160, 3), dtype=phase_live.np.uint8)
+    encoded, buffer = phase_live.cv2.imencode('.jpg', image)
+    assert encoded
+    frame = base64.b64encode(buffer).decode('ascii')
+
+    result = phase_live.analyze_webcam_frame(frame)
+
+    assert result['face_detected'] is False
+    assert result['eye_contact'] is None
+    assert result['posture'] is None
+    assert result['hint']

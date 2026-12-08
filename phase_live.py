@@ -735,6 +735,7 @@ def get_vision_status():
 
 _active_frame_sessions = set()
 _active_frame_lock = threading.Lock()
+_frame_processing_lock = threading.Lock()
 
 def init_socketio_events(socketio):
     """
@@ -812,24 +813,41 @@ def init_socketio_events(socketio):
         frame_id = data.get('frame_id')
         
         if not session_id or not frame_data:
-            return {'frame_id': frame_id, 'dropped': True}
+            return {
+                'frame_id': frame_id,
+                'dropped': True,
+                'reason': 'invalid_frame',
+                'message': 'A session and camera frame are required.',
+            }
             
         session = PresentationSession.get_by_id(session_id)
         if not session or session.status not in ('STREAMING', 'INTERRUPTED_Q&A'):
-            return {'frame_id': frame_id, 'dropped': True}
+            return {
+                'frame_id': frame_id,
+                'dropped': True,
+                'reason': 'session_unavailable',
+                'message': 'The live session is no longer active.',
+            }
 
         session.increment_metric("video_frames_received")
 
-        # Frame backpressure guard: If a previous frame is currently being processed
-        # for this session, drop this frame immediately to avoid thread buildup and latency lag.
-        session_id_str = str(session_id)
-        with _active_frame_lock:
-            if session_id_str in _active_frame_sessions:
-                session.increment_metric("video_frames_dropped")
-                return {'frame_id': frame_id, 'dropped': True}
-            _active_frame_sessions.add(session_id_str)
+        # Admit one frame process-wide; live frames are disposable, so never queue
+        # work behind a slow detector on a constrained server.
+        if not _frame_processing_lock.acquire(blocking=False):
+            session.increment_metric("video_frames_dropped")
+            return {
+                'frame_id': frame_id,
+                'dropped': True,
+                'reason': 'busy',
+                'message': 'Visual analysis is catching up; keeping the last measurements.',
+                'retry_after_ms': 500,
+            }
 
+        session_id_str = str(session_id)
         try:
+            with _active_frame_lock:
+                _active_frame_sessions.add(session_id_str)
+
             metrics = analyze_webcam_frame(frame_data, session)
             session.increment_metric("video_frames_analyzed")
             face_detected = metrics.get("face_detected", False)
@@ -870,13 +888,21 @@ def init_socketio_events(socketio):
                 "facial_blendshapes": facial_blendshapes,
                 "metric_confidence": metrics.get("metric_confidence", {}),
             }, room=request.sid, namespace='/ws/live-session')
-        except Exception as exc:
-            logger.warning('[LIVE WARN] Frame event failed: %s', exc)
+        except Exception:
+            logger.exception('[LIVE WARN] Frame event failed')
             session.increment_metric("video_frames_dropped")
-            return {'frame_id': frame_id, 'dropped': True}
+            return {
+                'frame_id': frame_id,
+                'dropped': True,
+                'reason': 'processing_error',
+                'message': 'Visual analysis failed for this frame; keeping the last measurements.',
+            }
         finally:
-            with _active_frame_lock:
-                _active_frame_sessions.discard(session_id_str)
+            try:
+                with _active_frame_lock:
+                    _active_frame_sessions.discard(session_id_str)
+            finally:
+                _frame_processing_lock.release()
         return {'frame_id': frame_id, 'dropped': False}
 
     @socketio.on('audio_chunk', namespace='/ws/live-session')

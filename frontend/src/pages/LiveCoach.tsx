@@ -337,8 +337,7 @@ const LiveCoach: React.FC = () => {
   const conf = realtimeFeedback.confidence;
   const headMovement = realtimeFeedback.headMovement;
   const facialBlendshapes = realtimeFeedback.facialBlendshapes;
-  const faceDetected = realtimeFeedback.faceDetected;
-  const gazeAvailable = faceDetected && realtimeFeedback.eyeContact !== null;
+  const gazeAvailable = realtimeFeedback.eyeContact !== null;
   const postureAvailable = realtimeFeedback.posture !== null;
   const headMovementAvailable = headMovement !== null;
   const trackingProxyAvailable = realtimeFeedback.confidence !== null;
