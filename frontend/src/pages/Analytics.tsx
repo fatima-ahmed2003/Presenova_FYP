@@ -95,7 +95,8 @@ const Analytics: React.FC = () => {
 
   // Global theme toggle: 'dark' (default) vs 'light'
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    return (localStorage.getItem('theme') as 'dark' | 'light') || 'dark';
+    const savedTheme = localStorage.getItem('presenova_theme') || localStorage.getItem('theme');
+    return savedTheme === 'light' ? 'light' : 'dark';
   });
 
   // Historical report overlay details modal state
@@ -112,6 +113,7 @@ const Analytics: React.FC = () => {
     } else {
       document.documentElement.classList.remove('light-theme');
     }
+    localStorage.setItem('presenova_theme', theme);
     localStorage.setItem('theme', theme);
   }, [theme]);
 

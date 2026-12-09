@@ -1,0 +1,146 @@
+:root.light-theme {
+  color-scheme: light;
+  --text-main: #111827;
+  --text: #111827;
+  --text-secondary: #334155;
+  --text-muted: #475569;
+  --primary: #6d28d9;
+  --primary-hover: #5b21b6;
+  --accent: #0369a1;
+  --success: #047857;
+  --warning: #92400e;
+  --danger: #b91c1c;
+}
+
+:root.light-theme :is(.layout, .main-content, .landing-page, .login-page, .analytics-page, .dashboard, .document-analyzer, .sa-page, .live-coach-page, .lc-page, .da3-practice, .download-container, .download-page, .pg-page, .pr-page, .comparison-dashboard, .report-dashboard) {
+  color: var(--text-main);
+}
+
+:root.light-theme :is(.layout, .main-content, .landing-page, .login-page, .analytics-page, .dashboard, .document-analyzer, .sa-page, .live-coach-page, .lc-page, .da3-practice, .download-container, .download-page, .pg-page, .pr-page, .comparison-dashboard, .report-dashboard) :is(h1, h2, h3, h4, h5, h6, .pg-hero-title, .pr-hero-title) {
+  color: var(--text-main) !important;
+  -webkit-text-fill-color: var(--text-main) !important;
+}
+
+:root.light-theme :is(.layout, .main-content, .landing-page, .login-page, .analytics-page, .dashboard, .document-analyzer, .sa-page, .live-coach-page, .lc-page, .da3-practice, .download-container, .download-page, .pg-page, .pr-page, .comparison-dashboard, .report-dashboard) :is(p, li, label, small, summary, td, th, dt, dd, figcaption, blockquote, span, a, strong, em, code, pre) {
+  color: var(--text-secondary) !important;
+}
+
+:root.light-theme :is(.layout, .main-content, .landing-page, .login-page, .analytics-page, .dashboard, .document-analyzer, .sa-page, .live-coach-page, .lc-page, .da3-practice, .download-container, .download-page, .pg-page, .pr-page, .comparison-dashboard, .report-dashboard) button {
+  color: var(--text-main) !important;
+}
+
+:root.light-theme :is(.layout, .main-content, .landing-page, .login-page, .analytics-page, .dashboard, .document-analyzer, .sa-page, .live-coach-page, .lc-page, .da3-practice, .download-container, .download-page, .pg-page, .pr-page, .comparison-dashboard, .report-dashboard) :is(input, textarea, select, option) {
+  color: var(--text-main) !important;
+  background-color: var(--surface) !important;
+}
+
+:root.light-theme :is(.layout, .main-content, .landing-page, .login-page, .analytics-page, .dashboard, .document-analyzer, .sa-page, .live-coach-page, .lc-page, .da3-practice, .download-container, .download-page, .pg-page, .pr-page, .comparison-dashboard, .report-dashboard) :is(input, textarea, select) {
+  border-color: #94a3b8;
+}
+
+:root.light-theme :is(.layout, .main-content, .landing-page, .login-page, .analytics-page, .dashboard, .document-analyzer, .sa-page, .live-coach-page, .lc-page, .da3-practice, .download-container, .download-page, .pg-page, .pr-page, .comparison-dashboard, .report-dashboard) :is(input, textarea)::placeholder {
+  color: #64748b !important;
+  opacity: 1;
+}
+
+:root.light-theme .app-sidebar {
+  background: #ffffff;
+}
+
+:root.light-theme .sidebar-link,
+:root.light-theme .sidebar-user-email,
+:root.light-theme .footer {
+  color: var(--text-muted);
+}
+
+:root.light-theme :is(.pg-page, .pr-page) {
+  background: var(--bg);
+}
+
+:root.light-theme .pg-page :is(.pg-step-card, .pg-file-dropzone, .pg-speaker-notes-box, .pg-theme-box, .pg-overrides-section, .pg-rehearsal-moat-box, .pg-moat-card, .pg-slide-preview-card, .pg-upgrade-modal, .pg-modal-features) {
+  background: var(--surface) !important;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme .pr-page :is(.pr-card, .pr-dropzone, .pr-tab-row, .pr-7cs-badge, .pr-mini-stat, .pr-coming-soon, .pr-insight-box, .pr-recommendations) {
+  background: var(--surface) !important;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme .download-container :is(.download-card, .download-notes-card, .card-icon) {
+  background: var(--surface) !important;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme :is(.da2-panel, .da2-stat, .da2-tip, .da2-file-card, .da2-fb-card, .da2-file-chip, .da2-hist-item, .da2-code) {
+  background: var(--surface) !important;
+  border-color: #cbd5e1 !important;
+}
+
+:root.light-theme .da3-practice :is(.da3-chat, .da3-card, .da3-chat-head, .message-ai .message-content, .da3-context-card) {
+  background: var(--surface) !important;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme .da3-practice .message-user .message-content {
+  color: #ffffff !important;
+}
+
+:root.light-theme .lc-page :is(.lc-camera-card, .lc-metric, .lc-start-card, .lc-feature, .lc-reminders, .lc-blendshape-report, .lc-checklist-card) {
+  background: var(--surface) !important;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme .comparison-dashboard :is(.comparison-summary-card, .comparison-insights, .comparison-improvements, .comparison-concerns, .comparison-table-section, .metric-item, .table-row) {
+  background: var(--surface) !important;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme .report-dashboard :is(.score-panel-card, .telemetry-panel-card, .seven-cs-card, .feedback-list-card, .qna-card, .rewrite-section-card, .qna-content) {
+  background: var(--surface) !important;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme .report-dashboard .dashboard-header-card {
+  color: #ffffff;
+}
+
+:root.light-theme .report-dashboard .dashboard-header-card :is(h1, h2, h3, h4, p, span, strong) {
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
+}
+
+:root.light-theme :is(.pg-btn-primary, .pg-btn-download, .pr-btn-primary, .pr-btn-download, .download-btn-win, .download-btn-apk, .card-badge, .score-badge, .login-button, .btn-primary, .btn-danger) {
+  color: #ffffff !important;
+}
+
+:root.light-theme :is(.score-green, .score-high, .score-delta.positive, .metric-delta.positive, .score-positive, .da2-grade.great, .da2-hist-score.great) {
+  color: #047857 !important;
+}
+
+:root.light-theme :is(.score-amber, .score-med, .da2-grade.warn, .da2-hist-score.warn, .status-checking) {
+  color: #92400e !important;
+}
+
+:root.light-theme :is(.score-red, .score-low, .score-delta.negative, .metric-delta.negative, .da2-grade.bad, .da2-hist-score.bad, .status-disconnected) {
+  color: #b91c1c !important;
+}
+
+:root.light-theme :is(.feature-link, .pg-hero-badge, .pr-hero-badge, .coach-badge, .gemini-badge, .lc-chip, .download-badge, .note-item h4, .pr-recommendations h4) {
+  color: #5b21b6 !important;
+}
+
+:root.light-theme .sidebar-avatar,
+:root.light-theme .badge-primary,
+:root.light-theme .badge-accent,
+:root.light-theme .badge-success,
+:root.light-theme .badge-warning,
+:root.light-theme .badge-danger {
+  color: #ffffff !important;
+}
+
+:root.light-theme .range-select option,
+:root.light-theme .pr-config-select option {
+  background: #ffffff;
+  color: var(--text-main);
+}

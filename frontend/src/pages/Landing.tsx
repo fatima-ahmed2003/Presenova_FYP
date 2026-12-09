@@ -229,10 +229,12 @@ const Landing: React.FC = () => {
     if (root.classList.contains('light-theme')) {
       root.classList.remove('light-theme');
       setIsLightTheme(false);
+      localStorage.setItem('theme', 'dark');
       localStorage.setItem('presenova_theme', 'dark');
     } else {
       root.classList.add('light-theme');
       setIsLightTheme(true);
+      localStorage.setItem('theme', 'light');
       localStorage.setItem('presenova_theme', 'light');
     }
   };
