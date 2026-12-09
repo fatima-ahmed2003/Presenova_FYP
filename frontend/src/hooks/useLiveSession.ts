@@ -88,6 +88,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   const isFinishingRef = useRef(false);
   const videoIntervalRef = useRef<any>(null);
   const videoFrameInFlightRef = useRef<number | null>(null);
+  const videoFrameWatchdogRef = useRef<any>(null);
   const videoRetryAfterRef = useRef(0);
   const lastFeedbackFrameRef = useRef(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -98,6 +99,20 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   const audioContextRef = useRef<AudioContext | null>(null);
   const microphoneRequestRef = useRef<MicrophoneAcquisition | null>(null);
   const firstFrameSentRef = useRef(false);
+
+  const clearVideoFrameWatchdog = () => {
+    if (videoFrameWatchdogRef.current) {
+      clearTimeout(videoFrameWatchdogRef.current);
+      videoFrameWatchdogRef.current = null;
+    }
+  };
+
+  const releaseVideoFrame = (frameId: number) => {
+    if (videoFrameInFlightRef.current !== frameId) return false;
+    clearVideoFrameWatchdog();
+    videoFrameInFlightRef.current = null;
+    return true;
+  };
 
   const releaseMicrophoneAcquisition = (acquisition: MicrophoneAcquisition, releaseAll = false) => {
     acquisition.leases = releaseAll ? 0 : Math.max(0, acquisition.leases - 1);
@@ -190,9 +205,24 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
 
     socket.on('realtime_feedback', (data: any) => {
       if (typeof data.frame_id === 'number') {
-        if (data.frame_id <= lastFeedbackFrameRef.current) return;
+        if (videoFrameInFlightRef.current === data.frame_id) {
+          releaseVideoFrame(data.frame_id);
+        }
+        if (data.frame_id <= lastFeedbackFrameRef.current) {
+          console.warn('Ignoring stale Live Coach feedback frame:', data.frame_id);
+          return;
+        }
         lastFeedbackFrameRef.current = data.frame_id;
       }
+      console.info('Live Coach feedback received:', {
+        frameId: data.frame_id,
+        faceDetected: data.face_detected === true,
+        hasGaze: typeof data.eye_contact === 'number',
+        hasPosture: typeof data.posture === 'number',
+        hasHeadMovement: typeof data.head_movement === 'number',
+        hasTrackingProxy: typeof data.confidence === 'number',
+        hasBlendshapes: !!data.facial_blendshapes,
+      });
       const blendshapeData = data.facial_blendshapes && typeof data.facial_blendshapes === 'object'
         ? Object.fromEntries(Object.entries(data.facial_blendshapes).filter((entry): entry is [string, number] =>
           typeof entry[1] === 'number' && Number.isFinite(entry[1])
@@ -236,6 +266,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
     socket.on('disconnect', (reason: string) => {
       console.log('Socket disconnected:', reason);
       videoFrameInFlightRef.current = null;
+      clearVideoFrameWatchdog();
       videoRetryAfterRef.current = 0;
       if (statusRef.current === 'CONNECTING' || statusRef.current === 'STREAMING' || statusRef.current === 'INTERRUPTED_Q&A') {
         if (statusRef.current === 'CONNECTING') {
@@ -274,6 +305,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       payload: { user_id: userId || 'guest', topic: topic.trim() },
     };
     videoFrameInFlightRef.current = null;
+    clearVideoFrameWatchdog();
     videoRetryAfterRef.current = 0;
     lastFeedbackFrameRef.current = 0;
     isFinishingRef.current = false;
@@ -351,6 +383,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       videoIntervalRef.current = null;
     }
     videoFrameInFlightRef.current = null;
+    clearVideoFrameWatchdog();
     videoRetryAfterRef.current = 0;
     if (audioIntervalRef.current) {
       clearInterval(audioIntervalRef.current);
@@ -404,24 +437,42 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
 
             const frameId = Math.round(performance.now());
             videoFrameInFlightRef.current = frameId;
+            videoFrameWatchdogRef.current = window.setTimeout(() => {
+              if (!releaseVideoFrame(frameId)) return;
+              console.warn('Live Coach frame timed out waiting for acknowledgement or analysis:', frameId);
+              videoRetryAfterRef.current = Date.now() + 1000;
+              setRealtimeFeedback((current) => ({
+                ...current,
+                hint: 'Visual analysis did not respond; retrying with a fresh frame and keeping previous measurements.',
+              }));
+            }, 15000);
             if (!firstFrameSentRef.current) {
               firstFrameSentRef.current = true;
-              setRealtimeFeedback((current) => ({ ...current, hint: 'Camera frame sent; waiting for visual feedback.' }));
+              setRealtimeFeedback((current) => ({ ...current, hint: 'Camera frame sent; waiting for landmark analysis.' }));
             }
+            console.info('Live Coach frame sent:', { frameId, width: canvas.width, height: canvas.height });
             socketRef.current.emit('video_frame', {
               session_id: sessionId,
               frame: frameBase64,
               frame_id: frameId,
             }, (ack: any) => {
-              if (ack?.dropped) {
+              if (videoFrameInFlightRef.current !== frameId) return;
+              if (ack?.dropped === true) {
                 const retryDelay = typeof ack.retry_after_ms === 'number' ? ack.retry_after_ms : 500;
                 videoRetryAfterRef.current = Date.now() + Math.max(250, retryDelay);
+                releaseVideoFrame(frameId);
                 setRealtimeFeedback((current) => ({
                   ...current,
                   hint: ack.message || 'Visual analysis is catching up; keeping the last measurements.',
                 }));
+                console.warn('Live Coach frame rejected:', { frameId, reason: ack.reason });
+                return;
               }
-              if (videoFrameInFlightRef.current === frameId) videoFrameInFlightRef.current = null;
+              if (ack?.accepted === true) {
+                console.info('Live Coach frame acknowledged; waiting for analysis:', frameId);
+              } else {
+                console.warn('Live Coach frame acknowledgement had no accepted status:', frameId, ack);
+              }
             });
           }
         }

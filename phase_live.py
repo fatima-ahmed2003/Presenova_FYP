@@ -154,9 +154,13 @@ try:
     _face_landmarker = create_face_mesh_detector()
     if _face_landmarker is None:
         logger.warning("[LIVE WARN] FaceLandmarker unavailable; expected cascades/face_landmarker.task")
+    else:
+        logger.info("[LIVE OK] MediaPipe FaceLandmarker initialized (model_ready=%s)", os.path.isfile(FACE_TASK_PATH))
     _pose_landmarker = create_pose_detector()
     if _pose_landmarker is None:
         logger.warning("[LIVE WARN] PoseLandmarker Lite unavailable; expected cascades/pose_landmarker_lite.task")
+    else:
+        logger.info("[LIVE OK] MediaPipe PoseLandmarker initialized (model_ready=%s)", os.path.isfile(POSE_TASK_PATH))
 except Exception as detector_error:
     MEDIAPIPE_IMPORT_ERROR = str(detector_error)
     logger.exception("[LIVE WARN] MediaPipe Tasks initialization failed: %s", detector_error)
@@ -436,18 +440,29 @@ def _calibrate_gaze(session, horizontal_ratio, vertical_ratio, blendshape_away=0
 
 def _decode_frame(base64_image_data):
     if not OPENCV_AVAILABLE:
+        logger.error("[LIVE FRAME] Decode unavailable: OpenCV is not initialized")
         return None
     if "," in base64_image_data:
         base64_image_data = base64_image_data.split(",", 1)[1]
-    img_bytes = base64.b64decode(base64_image_data)
+    try:
+        img_bytes = base64.b64decode(base64_image_data, validate=True)
+    except (ValueError, TypeError) as exc:
+        logger.warning("[LIVE FRAME] Base64 frame decoding failed: %s", exc)
+        return None
     np_arr = np.frombuffer(img_bytes, np.uint8)
     image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
     if image is None:
+        logger.warning("[LIVE FRAME] OpenCV could not decode the received image bytes=%d", len(img_bytes))
         return None
     height, width = image.shape[:2]
+    original_size = (width, height)
     if width > 480:
         target_height = max(1, round(height * 480 / width))
         image = cv2.resize(image, (480, target_height), interpolation=cv2.INTER_AREA)
+    logger.info(
+        "[LIVE FRAME] Decoded image width=%d height=%d resized=%s",
+        image.shape[1], image.shape[0], original_size != (image.shape[1], image.shape[0]),
+    )
     return image
 
 def _blendshape_map(blendshapes):
@@ -490,6 +505,10 @@ def _next_video_timestamp_ms():
 
 def _analyze_frame_with_tasks(img, session=None):
     if not OPENCV_AVAILABLE or _face_landmarker is None:
+        logger.warning(
+            "[LIVE INFERENCE] MediaPipe Tasks unavailable (opencv=%s face_detector=%s)",
+            OPENCV_AVAILABLE, _face_landmarker is not None,
+        )
         return None
     h, w = img.shape[:2]
     rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -499,8 +518,8 @@ def _analyze_frame_with_tasks(img, session=None):
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             face_result = _face_landmarker.detect_for_video(mp_image, timestamp)
             pose_result = _pose_landmarker.detect_for_video(mp_image, timestamp) if _pose_landmarker is not None else None
-    except Exception as exc:
-        logger.warning('[LIVE WARN] MediaPipe Tasks frame processing failed: %s', exc)
+    except Exception:
+        logger.exception('[LIVE INFERENCE] MediaPipe Tasks frame processing failed')
         return None
     pose_landmarks = pose_result.pose_landmarks[0] if pose_result and pose_result.pose_landmarks else None
     posture, posture_confidence = _estimate_posture_score(pose_landmarks, w, h)
@@ -592,23 +611,42 @@ def analyze_webcam_frame(base64_image_data: str, session=None) -> dict:
     if not base64_image_data:
         return _unmeasured_visual_result("No video signal was received.")
 
+    started_at = time.perf_counter()
     try:
         img = _decode_frame(base64_image_data)
         if img is None:
             reason = OPENCV_IMPORT_ERROR or "OpenCV could not decode this frame."
             return _unmeasured_visual_result(f"Camera frame could not be processed: {reason}")
 
+        inference_started_at = time.perf_counter()
         tasks_result = _analyze_frame_with_tasks(img, session)
+        inference_ms = (time.perf_counter() - inference_started_at) * 1000
         if tasks_result is not None:
+            logger.info(
+                "[LIVE INFERENCE] MediaPipe completed elapsed_ms=%.1f face=%s gaze=%s posture=%s head=%s blendshapes=%s",
+                inference_ms,
+                tasks_result.get("face_detected"),
+                tasks_result.get("eye_contact") is not None,
+                tasks_result.get("posture") is not None,
+                tasks_result.get("head_movement") is not None,
+                bool(tasks_result.get("facial_blendshapes")),
+            )
             return tasks_result
 
+        fallback_started_at = time.perf_counter()
         yunet_result = _yunet_fallback(img)
         if yunet_result is not None:
+            logger.info("[LIVE INFERENCE] YuNet fallback completed elapsed_ms=%.1f detailed_landmarks=false",
+                        (time.perf_counter() - fallback_started_at) * 1000)
             return yunet_result
 
+        logger.info(
+            "[LIVE INFERENCE] No face landmarks detected elapsed_ms=%.1f total_ms=%.1f",
+            inference_ms, (time.perf_counter() - started_at) * 1000,
+        )
         return _unmeasured_visual_result("Face not detected. Ensure adequate lighting and look directly at the camera.", "calibrating")
-    except Exception as e:
-        logger.error("[LIVE ERROR] Frame processing failed: %s", e)
+    except Exception:
+        logger.exception("[LIVE INFERENCE] Frame processing failed")
         return _unmeasured_visual_result("Camera analysis failed for this frame.")
 
 
@@ -726,6 +764,8 @@ def get_vision_status():
         "mediapipe_error": MEDIAPIPE_IMPORT_ERROR,
         "face_task_model_ready": os.path.isfile(FACE_TASK_PATH),
         "pose_task_model_ready": os.path.isfile(POSE_TASK_PATH),
+        "face_landmarker_initialized": _face_landmarker is not None,
+        "pose_landmarker_initialized": _pose_landmarker is not None,
         "yunet_fallback_ready": _yunet_detector is not None,
         "primary_analyzer": "mediapipe_tasks" if _face_landmarker is not None else ("opencv_yunet" if _yunet_detector is not None else None),
     }), 200
@@ -803,51 +843,9 @@ def init_socketio_events(socketio):
         socketio.emit('session_started', session_data, room=request.sid, namespace='/ws/live-session')
         return session_data
 
-    @socketio.on('video_frame', namespace='/ws/live-session')
-    def on_video_frame(data):
-        """
-        Processes a real-time frame, updates metrics, and returns feedback.
-        """
-        session_id = data.get('session_id')
-        frame_data = data.get('frame')
-        frame_id = data.get('frame_id')
-        
-        if not session_id or not frame_data:
-            return {
-                'frame_id': frame_id,
-                'dropped': True,
-                'reason': 'invalid_frame',
-                'message': 'A session and camera frame are required.',
-            }
-            
-        session = PresentationSession.get_by_id(session_id)
-        if not session or session.status not in ('STREAMING', 'INTERRUPTED_Q&A'):
-            return {
-                'frame_id': frame_id,
-                'dropped': True,
-                'reason': 'session_unavailable',
-                'message': 'The live session is no longer active.',
-            }
-
-        session.increment_metric("video_frames_received")
-
-        # Admit one frame process-wide; live frames are disposable, so never queue
-        # work behind a slow detector on a constrained server.
-        if not _frame_processing_lock.acquire(blocking=False):
-            session.increment_metric("video_frames_dropped")
-            return {
-                'frame_id': frame_id,
-                'dropped': True,
-                'reason': 'busy',
-                'message': 'Visual analysis is catching up; keeping the last measurements.',
-                'retry_after_ms': 500,
-            }
-
-        session_id_str = str(session_id)
+    def process_video_frame(session, session_id_str, sid, frame_data, frame_id):
+        started_at = time.perf_counter()
         try:
-            with _active_frame_lock:
-                _active_frame_sessions.add(session_id_str)
-
             metrics = analyze_webcam_frame(frame_data, session)
             session.increment_metric("video_frames_analyzed")
             face_detected = metrics.get("face_detected", False)
@@ -873,8 +871,8 @@ def init_socketio_events(socketio):
             if isinstance(facial_blendshapes, dict) and facial_blendshapes:
                 session.metrics.setdefault("facial_blendshape_samples", [])
                 session.update_metrics("facial_blendshape_samples", facial_blendshapes)
-            
-            socketio.emit('realtime_feedback', {
+
+            feedback = {
                 "frame_id": frame_id,
                 "face_detected": face_detected,
                 "eye_contact": eye_score,
@@ -887,23 +885,131 @@ def init_socketio_events(socketio):
                 "expression": "N/A",
                 "facial_blendshapes": facial_blendshapes,
                 "metric_confidence": metrics.get("metric_confidence", {}),
-            }, room=request.sid, namespace='/ws/live-session')
-        except Exception:
-            logger.exception('[LIVE WARN] Frame event failed')
-            session.increment_metric("video_frames_dropped")
-            return {
-                'frame_id': frame_id,
-                'dropped': True,
-                'reason': 'processing_error',
-                'message': 'Visual analysis failed for this frame; keeping the last measurements.',
             }
+            socketio.emit(
+                'realtime_feedback', feedback, room=sid, namespace='/ws/live-session'
+            )
+            logger.info(
+                "[LIVE FRAME] Feedback emitted session=%s sid=%s frame=%s elapsed_ms=%.1f face=%s metrics=%s",
+                session_id_str[:8], str(sid)[:8], frame_id,
+                (time.perf_counter() - started_at) * 1000,
+                face_detected,
+                {
+                    "gaze": eye_score is not None,
+                    "posture": posture_score is not None,
+                    "head": head_movement_score is not None,
+                    "tracking_proxy": confidence_score is not None,
+                    "blendshapes": bool(facial_blendshapes),
+                },
+            )
+        except Exception:
+            logger.exception(
+                "[LIVE FRAME] Processing or feedback emission failed session=%s frame=%s",
+                session_id_str[:8], frame_id,
+            )
+            try:
+                session.increment_metric("video_frames_dropped")
+                socketio.emit(
+                    'realtime_feedback',
+                    {
+                        "frame_id": frame_id,
+                        "face_detected": False,
+                        "processing_error": True,
+                        "hint": "Visual analysis failed for this frame; keeping the last valid measurements.",
+                    },
+                    room=sid,
+                    namespace='/ws/live-session',
+                )
+            except Exception:
+                logger.exception(
+                    "[LIVE FRAME] Could not emit processing error session=%s frame=%s",
+                    session_id_str[:8], frame_id,
+                )
         finally:
             try:
                 with _active_frame_lock:
                     _active_frame_sessions.discard(session_id_str)
             finally:
                 _frame_processing_lock.release()
-        return {'frame_id': frame_id, 'dropped': False}
+
+    @socketio.on('video_frame', namespace='/ws/live-session')
+    def on_video_frame(data):
+        """
+        Accepts a frame for background processing and acknowledges it immediately.
+        """
+        if not isinstance(data, dict):
+            return {'dropped': True, 'reason': 'invalid_frame', 'message': 'Invalid frame payload.'}
+        session_id = data.get('session_id')
+        frame_data = data.get('frame')
+        frame_id = data.get('frame_id')
+        
+        if not session_id or not isinstance(frame_data, str) or not frame_data:
+            return {
+                'frame_id': frame_id,
+                'dropped': True,
+                'reason': 'invalid_frame',
+                'message': 'A session and camera frame are required.',
+            }
+            
+        session = PresentationSession.get_by_id(session_id)
+        if not session or session.status not in ('STREAMING', 'INTERRUPTED_Q&A'):
+            return {
+                'frame_id': frame_id,
+                'dropped': True,
+                'reason': 'session_unavailable',
+                'message': 'The live session is no longer active.',
+            }
+
+        logger.info(
+            "[LIVE FRAME] Received session=%s sid=%s frame=%s encoded_chars=%d",
+            str(session_id)[:8], str(request.sid)[:8], frame_id, len(frame_data),
+        )
+        session.increment_metric("video_frames_received")
+
+        # Admit one frame process-wide; live frames are disposable, so never queue
+        # work behind a slow detector on a constrained server.
+        if not _frame_processing_lock.acquire(blocking=False):
+            session.increment_metric("video_frames_dropped")
+            logger.warning(
+                "[LIVE ACK] Rejected busy frame session=%s frame=%s",
+                str(session_id)[:8], frame_id,
+            )
+            return {
+                'frame_id': frame_id,
+                'dropped': True,
+                'reason': 'busy',
+                'message': 'Visual analysis is catching up; keeping the last measurements.',
+                'retry_after_ms': 500,
+            }
+
+        session_id_str = str(session_id)
+        sid = request.sid
+        try:
+            with _active_frame_lock:
+                _active_frame_sessions.add(session_id_str)
+            socketio.start_background_task(
+                process_video_frame, session, session_id_str, sid, frame_data, frame_id
+            )
+        except Exception:
+            logger.exception(
+                "[LIVE FRAME] Could not start background inference session=%s frame=%s",
+                session_id_str[:8], frame_id,
+            )
+            with _active_frame_lock:
+                _active_frame_sessions.discard(session_id_str)
+            _frame_processing_lock.release()
+            session.increment_metric("video_frames_dropped")
+            return {
+                'frame_id': frame_id,
+                'dropped': True,
+                'reason': 'worker_unavailable',
+                'message': 'Visual analysis could not start; keeping the last measurements.',
+            }
+        logger.info(
+            "[LIVE ACK] Accepted session=%s sid=%s frame=%s; inference dispatched asynchronously",
+            session_id_str[:8], str(sid)[:8], frame_id,
+        )
+        return {'frame_id': frame_id, 'dropped': False, 'accepted': True}
 
     @socketio.on('audio_chunk', namespace='/ws/live-session')
     def on_audio_chunk(data):
