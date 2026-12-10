@@ -341,6 +341,7 @@ const LiveCoach: React.FC = () => {
   const postureAvailable = realtimeFeedback.posture !== null;
   const headMovementAvailable = headMovement !== null;
   const trackingProxyAvailable = realtimeFeedback.confidence !== null;
+  const isMeasurementsStale = realtimeFeedback.measurementsStale;
   const facialBlendshapeEntries = Object.entries(facialBlendshapes || {})
     .sort((a, b) => b[1] - a[1])
     .slice(0, 3);
@@ -546,6 +547,14 @@ const LiveCoach: React.FC = () => {
 
                 {/* Metrics column */}
                 <div className="lc-side">
+                  <div
+                    className={`lc-analysis-status lc-analysis-status--${realtimeFeedback.analysisStatus}`}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <span>{realtimeFeedback.hint}</span>
+                    {isMeasurementsStale && <strong>Last valid measurements are stale</strong>}
+                  </div>
                   <div className="lc-metrics">
                     <div className="lc-metric">
                       <div className="lc-metric-top">
@@ -554,6 +563,7 @@ const LiveCoach: React.FC = () => {
                         </div>
                         <div className="lc-metric-text">
                           <div className="lc-metric-num">{gazeAvailable && eye !== null ? `${eye}%` : 'N/A'}</div>
+                          {realtimeFeedback.metricStale.eyeContact && gazeAvailable && <span className="lc-metric-stale">Stale</span>}
                           <div className="lc-metric-name">Camera-Facing Gaze (Approx.)</div>
                         </div>
                         {gazeAvailable && eye !== null && <Ring value={eye} />}
@@ -568,6 +578,7 @@ const LiveCoach: React.FC = () => {
                         </div>
                         <div className="lc-metric-text">
                           <div className="lc-metric-num">{postureAvailable && pos !== null ? `${pos}%` : 'N/A'}</div>
+                          {realtimeFeedback.metricStale.posture && postureAvailable && <span className="lc-metric-stale">Stale</span>}
                           <div className="lc-metric-name">Upper-Body Posture</div>
                         </div>
                         {postureAvailable && pos !== null && <Ring value={pos} />}
@@ -582,6 +593,7 @@ const LiveCoach: React.FC = () => {
                         </div>
                         <div className="lc-metric-text">
                           <div className="lc-metric-num">{headMovementAvailable && headMovement !== null ? `${headMovement}%` : 'N/A'}</div>
+                          {realtimeFeedback.metricStale.headMovement && headMovementAvailable && <span className="lc-metric-stale">Stale</span>}
                           <div className="lc-metric-name">Head Steadiness</div>
                         </div>
                         {headMovementAvailable && headMovement !== null && <Ring value={headMovement} />}
@@ -596,6 +608,7 @@ const LiveCoach: React.FC = () => {
                         </div>
                         <div className="lc-metric-text">
                           <div className="lc-metric-num">{trackingProxyAvailable ? `${conf}%` : 'N/A'}</div>
+                          {realtimeFeedback.metricStale.confidence && trackingProxyAvailable && <span className="lc-metric-stale">Stale</span>}
                           <div className="lc-metric-name">Visual Tracking Proxy</div>
                         </div>
                         {trackingProxyAvailable && conf !== null && <Ring value={conf} />}
@@ -610,6 +623,7 @@ const LiveCoach: React.FC = () => {
                         </div>
                         <div className="lc-metric-text">
                           <div className="lc-metric-num lc-emotion">{facialBlendshapes ? 'Measured' : 'N/A'}</div>
+                          {realtimeFeedback.metricStale.facialBlendshapes && facialBlendshapes && <span className="lc-metric-stale">Stale</span>}
                           <div className="lc-metric-name">Facial Blendshapes</div>
                         </div>
                       </div>

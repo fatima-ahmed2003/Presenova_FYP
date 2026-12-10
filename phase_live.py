@@ -202,7 +202,13 @@ def init_face_mesh():
     pass
 
 def _clip_score(value, low=0, high=100):
-    return int(max(low, min(high, value)))
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric_value):
+        return None
+    return int(max(low, min(high, numeric_value)))
 
 
 def _calculate_score_stability(values):
@@ -289,6 +295,7 @@ def _visual_result(
     expression="N/A",
     metric_confidence=None,
     facial_blendshapes=None,
+    analysis_status=None,
 ):
     eye_contact_score, posture_score = _smooth_visual_scores(
         _clip_score(eye_contact_score) if eye_contact_score is not None else None,
@@ -309,6 +316,13 @@ def _visual_result(
         posture_score=posture_score,
         head_movement_score=head_movement_score,
     )
+    if analysis_status is None:
+        if not face_detected:
+            analysis_status = "face_not_detected"
+        elif posture_score is None:
+            analysis_status = "upper_body_not_visible"
+        else:
+            analysis_status = "ready"
 
     return {
         "face_detected": face_detected,
@@ -329,11 +343,23 @@ def _visual_result(
         "head_movement": head_movement_score,
         "head_movement_score": head_movement_score,
         "gaze_calibration_status": gaze_calibration_status,
+        "analysis_status": analysis_status,
+        "metric_availability": {
+            "eye_contact": eye_contact_score is not None,
+            "posture": posture_score is not None,
+            "head_movement": head_movement_score is not None,
+            "confidence": confidence_score is not None,
+            "facial_blendshapes": bool(facial_blendshapes),
+        },
         "valid": face_detected
     }
 
 
-def _unmeasured_visual_result(hint, gaze_calibration_status="unavailable"):
+def _unmeasured_visual_result(
+    hint,
+    gaze_calibration_status="unavailable",
+    analysis_status="processing_error",
+):
     return {
         "face_detected": False,
         "eye_contact": None,
@@ -354,6 +380,14 @@ def _unmeasured_visual_result(hint, gaze_calibration_status="unavailable"):
         "head_movement": None,
         "head_movement_score": None,
         "gaze_calibration_status": gaze_calibration_status,
+        "analysis_status": analysis_status,
+        "metric_availability": {
+            "eye_contact": False,
+            "posture": False,
+            "head_movement": False,
+            "confidence": False,
+            "facial_blendshapes": False,
+        },
         "valid": False
     }
 
@@ -366,7 +400,13 @@ def _estimate_posture_score(pose_landmarks, frame_width, frame_height):
         left_hip, right_hip = points[23], points[24]
         nose = points[0]
         required = (left_shoulder, right_shoulder, left_hip, right_hip, nose)
-        if any(min(getattr(p, "visibility", 0.0), getattr(p, "presence", 0.0)) < 0.45 for p in required):
+        if any(
+            not all(math.isfinite(float(value)) for value in (
+                p.x, p.y, getattr(p, "visibility", 0.0), getattr(p, "presence", 0.0)
+            ))
+            or min(float(getattr(p, "visibility", 0.0)), float(getattr(p, "presence", 0.0))) < 0.45
+            for p in required
+        ):
             return None, None
         shoulder_span = math.hypot((right_shoulder.x-left_shoulder.x)*frame_width,
                                    (right_shoulder.y-left_shoulder.y)*frame_height)
@@ -383,7 +423,7 @@ def _estimate_posture_score(pose_landmarks, frame_width, frame_height):
         penalty = min(45, tilt * 100) + min(55, head_offset * 100)
         confidence = _clip_score(sum(min(getattr(p, "visibility", 0.0), getattr(p, "presence", 0.0)) for p in required) / len(required) * 100)
         return _clip_score(100 - penalty), confidence
-    except (AttributeError, IndexError, TypeError, ValueError):
+    except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
         return None, None
 
 
@@ -456,9 +496,11 @@ def _decode_frame(base64_image_data):
         return None
     height, width = image.shape[:2]
     original_size = (width, height)
-    if width > 480:
-        target_height = max(1, round(height * 480 / width))
-        image = cv2.resize(image, (480, target_height), interpolation=cv2.INTER_AREA)
+    if max(width, height) > 384:
+        scale = 384 / max(width, height)
+        target_width = max(1, round(width * scale))
+        target_height = max(1, round(height * scale))
+        image = cv2.resize(image, (target_width, target_height), interpolation=cv2.INTER_AREA)
     logger.info(
         "[LIVE FRAME] Decoded image width=%d height=%d resized=%s",
         image.shape[1], image.shape[0], original_size != (image.shape[1], image.shape[0]),
@@ -466,7 +508,15 @@ def _decode_frame(base64_image_data):
     return image
 
 def _blendshape_map(blendshapes):
-    return {item.category_name: float(item.score) for item in (blendshapes or [])}
+    values = {}
+    for item in blendshapes or []:
+        try:
+            score = float(item.score)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(score):
+            values[item.category_name] = score
+    return values
 
 
 def _gaze_ratios(landmarks):
@@ -504,42 +554,87 @@ def _next_video_timestamp_ms():
 
 
 def _analyze_frame_with_tasks(img, session=None):
-    if not OPENCV_AVAILABLE or _face_landmarker is None:
+    if not OPENCV_AVAILABLE or (_face_landmarker is None and _pose_landmarker is None):
         logger.warning(
-            "[LIVE INFERENCE] MediaPipe Tasks unavailable (opencv=%s face_detector=%s)",
-            OPENCV_AVAILABLE, _face_landmarker is not None,
+            "[LIVE INFERENCE] MediaPipe Tasks unavailable (opencv=%s face_detector=%s pose_detector=%s)",
+            OPENCV_AVAILABLE, _face_landmarker is not None, _pose_landmarker is not None,
         )
         return None
     h, w = img.shape[:2]
     rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     timestamp = _next_video_timestamp_ms()
-    try:
-        with _vision_lock:
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            face_result = _face_landmarker.detect_for_video(mp_image, timestamp)
-            pose_result = _pose_landmarker.detect_for_video(mp_image, timestamp) if _pose_landmarker is not None else None
-    except Exception:
-        logger.exception('[LIVE INFERENCE] MediaPipe Tasks frame processing failed')
-        return None
+    with _vision_lock:
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+    face_result = None
+    pose_result = None
+    face_error = False
+    pose_error = False
+    if _face_landmarker is not None:
+        face_started_at = time.perf_counter()
+        try:
+            with _vision_lock:
+                face_result = _face_landmarker.detect_for_video(mp_image, timestamp)
+            face_landmark_count = len(face_result.face_landmarks[0]) if face_result and face_result.face_landmarks else 0
+            logger.info(
+                "[LIVE INFERENCE] FaceLandmarker completed elapsed_ms=%.1f landmarks=%d",
+                (time.perf_counter() - face_started_at) * 1000,
+                face_landmark_count,
+            )
+        except Exception:
+            face_error = True
+            logger.exception("[LIVE INFERENCE] FaceLandmarker inference failed")
+    if _pose_landmarker is not None:
+        pose_started_at = time.perf_counter()
+        try:
+            with _vision_lock:
+                pose_result = _pose_landmarker.detect_for_video(mp_image, timestamp)
+            pose_landmark_count = len(pose_result.pose_landmarks[0]) if pose_result and pose_result.pose_landmarks else 0
+            logger.info(
+                "[LIVE INFERENCE] PoseLandmarker completed elapsed_ms=%.1f landmarks=%d",
+                (time.perf_counter() - pose_started_at) * 1000,
+                pose_landmark_count,
+            )
+        except Exception:
+            pose_error = True
+            logger.exception("[LIVE INFERENCE] PoseLandmarker inference failed")
+    if face_result is None and pose_result is None and (face_error or pose_error):
+        return _unmeasured_visual_result(
+            "Landmark inference failed for this frame; retrying with the next frame.",
+            analysis_status="processing_error",
+        )
+
     pose_landmarks = pose_result.pose_landmarks[0] if pose_result and pose_result.pose_landmarks else None
     posture, posture_confidence = _estimate_posture_score(pose_landmarks, w, h)
 
-    if not face_result.face_landmarks:
+    if face_result is None or not face_result.face_landmarks:
+        if face_error or pose_error:
+            hint = "Landmark inference failed; displaying measurements from the detector that succeeded."
+            analysis_status = "processing_error"
+        elif posture is not None:
+            hint = "Face not detected; posture is measured from visible shoulder and hip landmarks."
+            analysis_status = "face_not_detected"
+        else:
+            hint = "Face and posture landmarks are unavailable in this frame."
+            analysis_status = "face_not_detected"
         return _visual_result(
-            None, posture,
-            'Face not detected; posture is measured only when shoulder and hip landmarks are visible.' if posture is not None else 'Face and posture landmarks are unavailable in this frame.',
+            None,
+            posture,
+            hint,
             session=session, face_detected=False,
             posture_method='mediapipe_tasks_pose' if posture is not None else None,
             metric_confidence={'posture': posture_confidence if posture is not None else None},
+            analysis_status=analysis_status,
         )
 
     landmarks = face_result.face_landmarks[0]
     if len(landmarks) < 478:
         return _visual_result(
             None, posture, 'Face landmarks are incomplete; available posture measurement is retained.',
-            session=session, face_detected=False,
+            session=session, face_detected=True,
             posture_method='mediapipe_tasks_pose' if posture is not None else None,
             metric_confidence={'posture': posture_confidence if posture is not None else None},
+            analysis_status='tracking_insufficient',
         )
 
     blendshapes = face_result.face_blendshapes[0] if face_result.face_blendshapes else []
@@ -561,14 +656,21 @@ def _analyze_frame_with_tasks(img, session=None):
         head_confidence = _clip_score(90 * face_visibility)
 
     facial_blendshapes = _measure_facial_blendshapes(blendshapes, session) if blendshapes else None
-    if calibration_status == 'calibrating':
+    if face_error or pose_error:
+        hint = 'Some landmark inference failed; displaying measurements from the detector that succeeded.'
+        analysis_status = 'processing_error'
+    elif calibration_status == 'calibrating':
         hint = 'Look toward the camera for gaze calibration to finish.'
+        analysis_status = 'tracking_insufficient' if posture is None and head_score is None and not facial_blendshapes else 'ready'
     elif posture is None:
         hint = 'Face detected; posture needs visible shoulders and hips.'
+        analysis_status = 'upper_body_not_visible'
     elif gaze is None:
         hint = 'Face detected; gaze calibration needs a few seconds of visible eyes.'
+        analysis_status = 'tracking_insufficient'
     else:
         hint = 'Face, gaze, head pose and upper-body landmarks are being tracked.'
+        analysis_status = 'ready'
     return _visual_result(
         gaze, posture, hint, session=session, face_detected=True, visibility_score=face_visibility,
         gaze_method='mediapipe_tasks_iris_blendshapes' if gaze is not None else None,
@@ -576,6 +678,7 @@ def _analyze_frame_with_tasks(img, session=None):
         head_movement_score=head_score, gaze_calibration_status=calibration_status,
         expression='N/A',
         facial_blendshapes=facial_blendshapes,
+        analysis_status=analysis_status,
         metric_confidence={
             'eye_contact': _clip_score(gaze_confidence * face_visibility) if gaze_confidence is not None else None,
             'posture': posture_confidence if posture is not None else None,
@@ -596,8 +699,15 @@ def _yunet_fallback(img):
         if faces is None or not len(faces):
             return None
         face_confidence = _clip_score(float(max(faces, key=lambda row: row[2] * row[3])[14]) * 100)
-        result = _unmeasured_visual_result('YuNet detected a face; detailed face and pose landmarks are unavailable.')
-        result.update({'face_detected': True, 'valid': True, 'face_detection_confidence': face_confidence})
+        result = _unmeasured_visual_result(
+            'YuNet detected a face; detailed face and pose landmarks are unavailable.',
+            analysis_status="landmarks_unavailable",
+        )
+        result.update({
+            'face_detected': True,
+            'valid': True,
+            'face_detection_confidence': face_confidence,
+        })
         return result
     except Exception as exc:
         logger.warning('[LIVE WARN] YuNet fallback failed: %s', exc)
@@ -609,27 +719,31 @@ def analyze_webcam_frame(base64_image_data: str, session=None) -> dict:
     Uses MediaPipe Tasks and YuNet face detection fallback only.
     """
     if not base64_image_data:
-        return _unmeasured_visual_result("No video signal was received.")
+        return _unmeasured_visual_result("No video signal was received.", analysis_status="invalid_frame")
 
     started_at = time.perf_counter()
     try:
         img = _decode_frame(base64_image_data)
         if img is None:
             reason = OPENCV_IMPORT_ERROR or "OpenCV could not decode this frame."
-            return _unmeasured_visual_result(f"Camera frame could not be processed: {reason}")
+            return _unmeasured_visual_result(
+                f"Camera frame could not be processed: {reason}",
+                analysis_status="invalid_frame",
+            )
 
         inference_started_at = time.perf_counter()
         tasks_result = _analyze_frame_with_tasks(img, session)
         inference_ms = (time.perf_counter() - inference_started_at) * 1000
         if tasks_result is not None:
             logger.info(
-                "[LIVE INFERENCE] MediaPipe completed elapsed_ms=%.1f face=%s gaze=%s posture=%s head=%s blendshapes=%s",
+                "[LIVE INFERENCE] MediaPipe completed elapsed_ms=%.1f face=%s gaze=%s posture=%s head=%s blendshapes=%s status=%s",
                 inference_ms,
                 tasks_result.get("face_detected"),
                 tasks_result.get("eye_contact") is not None,
                 tasks_result.get("posture") is not None,
                 tasks_result.get("head_movement") is not None,
                 bool(tasks_result.get("facial_blendshapes")),
+                tasks_result.get("analysis_status"),
             )
             return tasks_result
 
@@ -644,10 +758,17 @@ def analyze_webcam_frame(base64_image_data: str, session=None) -> dict:
             "[LIVE INFERENCE] No face landmarks detected elapsed_ms=%.1f total_ms=%.1f",
             inference_ms, (time.perf_counter() - started_at) * 1000,
         )
-        return _unmeasured_visual_result("Face not detected. Ensure adequate lighting and look directly at the camera.", "calibrating")
+        return _unmeasured_visual_result(
+            "Face not detected. Ensure adequate lighting and look directly at the camera.",
+            "calibrating",
+            analysis_status="face_not_detected",
+        )
     except Exception:
         logger.exception("[LIVE INFERENCE] Frame processing failed")
-        return _unmeasured_visual_result("Camera analysis failed for this frame.")
+        return _unmeasured_visual_result(
+            "Camera analysis failed for this frame.",
+            analysis_status="processing_error",
+        )
 
 
 def _detect_live_speech_activity(rms_samples, sample_period_ms=50):
@@ -753,6 +874,13 @@ def get_vision_status():
     """
     Reports native CV dependency status for debugging live webcam analysis.
     """
+    with _active_frame_lock:
+        processing_elapsed_ms = (
+            (time.perf_counter() - _frame_processing_started_at) * 1000
+            if _frame_processing_started_at is not None
+            else None
+        )
+        active_frame_session_count = len(_active_frame_sessions)
     return jsonify({
         "opencv_available": OPENCV_AVAILABLE,
         "opencv_version": cv2.__version__ if OPENCV_AVAILABLE else None,
@@ -768,6 +896,10 @@ def get_vision_status():
         "pose_landmarker_initialized": _pose_landmarker is not None,
         "yunet_fallback_ready": _yunet_detector is not None,
         "primary_analyzer": "mediapipe_tasks" if _face_landmarker is not None else ("opencv_yunet" if _yunet_detector is not None else None),
+        "frame_processing_busy": _frame_processing_lock.locked(),
+        "frame_processing_elapsed_ms": round(processing_elapsed_ms, 1) if processing_elapsed_ms is not None else None,
+        "active_frame_session_count": active_frame_session_count,
+        "socketio_async_mode": os.getenv("SOCKETIO_ASYNC_MODE", "threading"),
     }), 200
 
 
@@ -776,6 +908,7 @@ def get_vision_status():
 _active_frame_sessions = set()
 _active_frame_lock = threading.Lock()
 _frame_processing_lock = threading.Lock()
+_frame_processing_started_at = None
 
 def init_socketio_events(socketio):
     """
@@ -845,6 +978,20 @@ def init_socketio_events(socketio):
 
     def process_video_frame(session, session_id_str, sid, frame_data, frame_id):
         started_at = time.perf_counter()
+        frame_slot_released = False
+
+        def release_frame_slot():
+            nonlocal frame_slot_released
+            global _frame_processing_started_at
+            if frame_slot_released:
+                return
+            frame_slot_released = True
+            with _active_frame_lock:
+                _active_frame_sessions.discard(session_id_str)
+                _frame_processing_started_at = None
+            _frame_processing_lock.release()
+
+        feedback = None
         try:
             metrics = analyze_webcam_frame(frame_data, session)
             session.increment_metric("video_frames_analyzed")
@@ -885,58 +1032,62 @@ def init_socketio_events(socketio):
                 "expression": "N/A",
                 "facial_blendshapes": facial_blendshapes,
                 "metric_confidence": metrics.get("metric_confidence", {}),
+                "metric_availability": metrics.get("metric_availability", {}),
+                "analysis_status": metrics.get("analysis_status", "tracking_insufficient"),
             }
-            socketio.emit(
-                'realtime_feedback', feedback, room=sid, namespace='/ws/live-session'
-            )
-            logger.info(
-                "[LIVE FRAME] Feedback emitted session=%s sid=%s frame=%s elapsed_ms=%.1f face=%s metrics=%s",
-                session_id_str[:8], str(sid)[:8], frame_id,
-                (time.perf_counter() - started_at) * 1000,
-                face_detected,
-                {
-                    "gaze": eye_score is not None,
-                    "posture": posture_score is not None,
-                    "head": head_movement_score is not None,
-                    "tracking_proxy": confidence_score is not None,
-                    "blendshapes": bool(facial_blendshapes),
-                },
-            )
         except Exception:
             logger.exception(
-                "[LIVE FRAME] Processing or feedback emission failed session=%s frame=%s",
+                "[LIVE FRAME] Processing failed session=%s frame=%s",
                 session_id_str[:8], frame_id,
             )
             try:
                 session.increment_metric("video_frames_dropped")
+            except Exception:
+                logger.exception(
+                    "[LIVE FRAME] Could not record dropped frame session=%s frame=%s",
+                    session_id_str[:8], frame_id,
+                )
+            feedback = {
+                "frame_id": frame_id,
+                "face_detected": False,
+                "processing_error": True,
+                "analysis_status": "processing_error",
+                "metric_availability": {
+                    "eye_contact": False,
+                    "posture": False,
+                    "head_movement": False,
+                    "confidence": False,
+                    "facial_blendshapes": False,
+                },
+                "hint": "Visual analysis failed for this frame; keeping the last valid measurements.",
+            }
+        finally:
+            release_frame_slot()
+
+        if feedback is not None:
+            try:
                 socketio.emit(
-                    'realtime_feedback',
-                    {
-                        "frame_id": frame_id,
-                        "face_detected": False,
-                        "processing_error": True,
-                        "hint": "Visual analysis failed for this frame; keeping the last valid measurements.",
-                    },
-                    room=sid,
-                    namespace='/ws/live-session',
+                    'realtime_feedback', feedback, room=sid, namespace='/ws/live-session'
+                )
+                logger.info(
+                    "[LIVE FRAME] Feedback emitted session=%s sid=%s frame=%s elapsed_ms=%.1f status=%s available=%s",
+                    session_id_str[:8], str(sid)[:8], frame_id,
+                    (time.perf_counter() - started_at) * 1000,
+                    feedback.get("analysis_status"),
+                    feedback.get("metric_availability"),
                 )
             except Exception:
                 logger.exception(
-                    "[LIVE FRAME] Could not emit processing error session=%s frame=%s",
+                    "[LIVE FRAME] Feedback emission failed session=%s frame=%s",
                     session_id_str[:8], frame_id,
                 )
-        finally:
-            try:
-                with _active_frame_lock:
-                    _active_frame_sessions.discard(session_id_str)
-            finally:
-                _frame_processing_lock.release()
 
     @socketio.on('video_frame', namespace='/ws/live-session')
     def on_video_frame(data):
         """
         Accepts a frame for background processing and acknowledges it immediately.
         """
+        global _frame_processing_started_at
         if not isinstance(data, dict):
             return {'dropped': True, 'reason': 'invalid_frame', 'message': 'Invalid frame payload.'}
         session_id = data.get('session_id')
@@ -970,34 +1121,48 @@ def init_socketio_events(socketio):
         # work behind a slow detector on a constrained server.
         if not _frame_processing_lock.acquire(blocking=False):
             session.increment_metric("video_frames_dropped")
+            with _active_frame_lock:
+                processing_ms = (
+                    (time.perf_counter() - _frame_processing_started_at) * 1000
+                    if _frame_processing_started_at is not None
+                    else None
+                )
             logger.warning(
-                "[LIVE ACK] Rejected busy frame session=%s frame=%s",
+                "[LIVE ACK] Rejected busy frame session=%s frame=%s processing_ms=%s",
                 str(session_id)[:8], frame_id,
+                f"{processing_ms:.1f}" if processing_ms is not None else "unknown",
             )
             return {
                 'frame_id': frame_id,
                 'dropped': True,
                 'reason': 'busy',
-                'message': 'Visual analysis is catching up; keeping the last measurements.',
-                'retry_after_ms': 500,
+                'message': 'A previous frame is still being analyzed; retrying shortly.',
+                'retry_after_ms': 750,
             }
 
         session_id_str = str(session_id)
         sid = request.sid
+        worker_started = False
         try:
             with _active_frame_lock:
                 _active_frame_sessions.add(session_id_str)
+                _frame_processing_started_at = time.perf_counter()
             socketio.start_background_task(
                 process_video_frame, session, session_id_str, sid, frame_data, frame_id
             )
+            worker_started = True
         except Exception:
             logger.exception(
                 "[LIVE FRAME] Could not start background inference session=%s frame=%s",
                 session_id_str[:8], frame_id,
             )
-            with _active_frame_lock:
-                _active_frame_sessions.discard(session_id_str)
-            _frame_processing_lock.release()
+        finally:
+            if not worker_started:
+                with _active_frame_lock:
+                    _active_frame_sessions.discard(session_id_str)
+                    _frame_processing_started_at = None
+                _frame_processing_lock.release()
+        if not worker_started:
             session.increment_metric("video_frames_dropped")
             return {
                 'frame_id': frame_id,

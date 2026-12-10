@@ -3,6 +3,17 @@ import { io, Socket } from 'socket.io-client';
 import { API_BASE_URL, submitPresentationSession } from '../services/api';
 
 export type SessionStatus = 'IDLE' | 'CONNECTING' | 'STREAMING' | 'INTERRUPTED_Q&A' | 'REPORT_GENERATING' | 'FINISHED';
+export type VisualAnalysisStatus =
+  | 'initializing'
+  | 'processing'
+  | 'ready'
+  | 'face_not_detected'
+  | 'upper_body_not_visible'
+  | 'tracking_insufficient'
+  | 'landmarks_unavailable'
+  | 'invalid_frame'
+  | 'server_error'
+  | 'stale';
 
 export interface RealtimeFeedback {
   eyeContact: number | null;
@@ -15,6 +26,16 @@ export interface RealtimeFeedback {
   emotion: string;
   facialBlendshapes: Record<string, number> | null;
   metricConfidence: { eyeContact: number | null; posture: number | null; headMovement: number | null };
+  analysisStatus: VisualAnalysisStatus;
+  lastFeedbackAt: number | null;
+  measurementsStale: boolean;
+  metricStale: {
+    eyeContact: boolean;
+    posture: boolean;
+    headMovement: boolean;
+    confidence: boolean;
+    facialBlendshapes: boolean;
+  };
 }
 
 export interface UseLiveSessionProps {
@@ -29,6 +50,14 @@ interface MicrophoneAcquisition {
   leases: number;
   settled: boolean;
 }
+
+const staleMetricFlags = (feedback: RealtimeFeedback) => ({
+  eyeContact: feedback.metricStale.eyeContact || feedback.eyeContact !== null,
+  posture: feedback.metricStale.posture || feedback.posture !== null,
+  headMovement: feedback.metricStale.headMovement || feedback.headMovement !== null,
+  confidence: feedback.metricStale.confidence || feedback.confidence !== null,
+  facialBlendshapes: feedback.metricStale.facialBlendshapes || feedback.facialBlendshapes !== null,
+});
 
 export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveSessionProps) => {
   const [status, setStatus] = useState<SessionStatus>('IDLE');
@@ -49,6 +78,16 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
     emotion: 'N/A',
     facialBlendshapes: null,
     metricConfidence: { eyeContact: null, posture: null, headMovement: null },
+    analysisStatus: 'initializing',
+    lastFeedbackAt: null,
+    measurementsStale: false,
+    metricStale: {
+      eyeContact: false,
+      posture: false,
+      headMovement: false,
+      confidence: false,
+      facialBlendshapes: false,
+    },
   });
   const [micActive, setMicActive] = useState(false);
   const [micEnabled, setMicEnabled] = useState(true);
@@ -64,7 +103,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   // configured server-side (speech-to-text availability for WPM/fillers/pitch).
   const [sttAvailable, setSttAvailable] = useState(true);
 
-  const clearVisualFeedback = (hint = 'Waiting for a readable video frame.') => {
+  const clearVisualFeedback = (hint = 'Initializing visual analysis.') => {
     setRealtimeFeedback({
       eyeContact: null,
       posture: null,
@@ -76,6 +115,16 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       emotion: 'N/A',
       facialBlendshapes: null,
       metricConfidence: { eyeContact: null, posture: null, headMovement: null },
+      analysisStatus: 'initializing',
+      lastFeedbackAt: null,
+      measurementsStale: false,
+      metricStale: {
+        eyeContact: false,
+        posture: false,
+        headMovement: false,
+        confidence: false,
+        facialBlendshapes: false,
+      },
     });
   };
 
@@ -91,6 +140,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   const videoFrameWatchdogRef = useRef<any>(null);
   const videoRetryAfterRef = useRef(0);
   const lastFeedbackFrameRef = useRef(0);
+  const visualAnalysisStartedAtRef = useRef<number | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioIntervalRef = useRef<any>(null);
   const audioStreamRef = useRef<MediaStream | null>(null);
@@ -98,7 +148,6 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   const audioRmsSamplesRef = useRef<number[]>([]);
   const audioContextRef = useRef<AudioContext | null>(null);
   const microphoneRequestRef = useRef<MicrophoneAcquisition | null>(null);
-  const firstFrameSentRef = useRef(false);
 
   const clearVideoFrameWatchdog = () => {
     if (videoFrameWatchdogRef.current) {
@@ -204,6 +253,10 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
     socket.on('session_started', handleSessionStarted);
 
     socket.on('realtime_feedback', (data: any) => {
+      if (!data || typeof data !== 'object') {
+        console.warn('Ignoring malformed Live Coach feedback payload:', data);
+        return;
+      }
       if (typeof data.frame_id === 'number') {
         if (videoFrameInFlightRef.current === data.frame_id) {
           releaseVideoFrame(data.frame_id);
@@ -229,25 +282,72 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
         ))
         : null;
       const confidenceData = data.metric_confidence || {};
+      const validStatuses: VisualAnalysisStatus[] = [
+        'initializing',
+        'processing',
+        'ready',
+        'face_not_detected',
+        'upper_body_not_visible',
+        'tracking_insufficient',
+        'landmarks_unavailable',
+        'invalid_frame',
+        'server_error',
+        'stale',
+      ];
+      const reportedStatus = data.processing_error
+        ? 'server_error'
+        : data.analysis_status === 'processing_error'
+          ? 'server_error'
+          : validStatuses.includes(data.analysis_status)
+            ? data.analysis_status as VisualAnalysisStatus
+            : data.face_detected === true
+              ? data.posture == null ? 'upper_body_not_visible' : 'ready'
+              : 'face_not_detected';
+      const finiteNumber = (value: unknown): number | null =>
+        typeof value === 'number' && Number.isFinite(value) ? value : null;
+      const eyeContact = finiteNumber(data.eye_contact);
+      const posture = finiteNumber(data.posture);
+      const headMovement = finiteNumber(data.head_movement);
+      const confidence = finiteNumber(data.confidence);
+      const hasBlendshapes = !!(blendshapeData && Object.keys(blendshapeData).length);
       setRealtimeFeedback((current) => ({
-        eyeContact: typeof data.eye_contact === 'number' ? data.eye_contact : current.eyeContact,
-        posture: typeof data.posture === 'number' ? data.posture : current.posture,
-        headMovement: typeof data.head_movement === 'number' ? data.head_movement : current.headMovement,
+        eyeContact: eyeContact ?? current.eyeContact,
+        posture: posture ?? current.posture,
+        headMovement: headMovement ?? current.headMovement,
         gazeCalibrationStatus: data.gaze_calibration_status === 'calibrated'
           ? 'calibrated'
           : data.gaze_calibration_status === 'calibrating' ? 'calibrating' : 'unavailable',
         faceDetected: data.face_detected === true,
-        hint: data.hint || 'Face not detected. Waiting for a valid frame.',
-        confidence: typeof data.confidence === 'number' ? data.confidence : current.confidence,
+        hint: typeof data.hint === 'string' && data.hint
+          ? data.hint
+          : 'Waiting for the next valid visual analysis result.',
+        confidence: confidence ?? current.confidence,
         emotion: data.emotion || 'N/A',
         facialBlendshapes: blendshapeData && Object.keys(blendshapeData).length
           ? blendshapeData
           : current.facialBlendshapes,
         metricConfidence: {
-          eyeContact: typeof confidenceData.eye_contact === 'number' ? confidenceData.eye_contact : current.metricConfidence.eyeContact,
-          posture: typeof confidenceData.posture === 'number' ? confidenceData.posture : current.metricConfidence.posture,
-          headMovement: typeof confidenceData.head_movement === 'number' ? confidenceData.head_movement : current.metricConfidence.headMovement,
+          eyeContact: finiteNumber(confidenceData.eye_contact) ?? current.metricConfidence.eyeContact,
+          posture: finiteNumber(confidenceData.posture) ?? current.metricConfidence.posture,
+          headMovement: finiteNumber(confidenceData.head_movement) ?? current.metricConfidence.headMovement,
         },
+        analysisStatus: reportedStatus,
+        lastFeedbackAt: Date.now(),
+        metricStale: {
+          eyeContact: eyeContact === null && (current.metricStale.eyeContact || current.eyeContact !== null),
+          posture: posture === null && (current.metricStale.posture || current.posture !== null),
+          headMovement: headMovement === null && (current.metricStale.headMovement || current.headMovement !== null),
+          confidence: confidence === null && (current.metricStale.confidence || current.confidence !== null),
+          facialBlendshapes: !hasBlendshapes
+            && (current.metricStale.facialBlendshapes || current.facialBlendshapes !== null),
+        },
+        measurementsStale: [
+          eyeContact === null && (current.metricStale.eyeContact || current.eyeContact !== null),
+          posture === null && (current.metricStale.posture || current.posture !== null),
+          headMovement === null && (current.metricStale.headMovement || current.headMovement !== null),
+          confidence === null && (current.metricStale.confidence || current.confidence !== null),
+          !hasBlendshapes && (current.metricStale.facialBlendshapes || current.facialBlendshapes !== null),
+        ].some(Boolean),
       }));
     });
 
@@ -268,6 +368,16 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       videoFrameInFlightRef.current = null;
       clearVideoFrameWatchdog();
       videoRetryAfterRef.current = 0;
+      setRealtimeFeedback((current) => {
+        const metricStale = staleMetricFlags(current);
+        return {
+          ...current,
+          analysisStatus: 'server_error',
+          metricStale,
+          measurementsStale: Object.values(metricStale).some(Boolean),
+          hint: 'Live analysis connection was interrupted; reconnecting before sending more frames.',
+        };
+      });
       if (statusRef.current === 'CONNECTING' || statusRef.current === 'STREAMING' || statusRef.current === 'INTERRUPTED_Q&A') {
         if (statusRef.current === 'CONNECTING') {
           failSessionStart('Connection to Live Coach was interrupted before the session started. Please retry.');
@@ -297,7 +407,6 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
     setFinalReport(null);
     setSessionId(null);
     sessionIdRef.current = null;
-    firstFrameSentRef.current = false;
     const attempt = ++sessionStartAttemptRef.current;
     sentStartAttemptRef.current = 0;
     pendingStartRef.current = {
@@ -309,7 +418,8 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
     videoRetryAfterRef.current = 0;
     lastFeedbackFrameRef.current = 0;
     isFinishingRef.current = false;
-    clearVisualFeedback('Preparing session...');
+    visualAnalysisStartedAtRef.current = Date.now();
+    clearVisualFeedback('Initializing visual analysis.');
     statusRef.current = 'CONNECTING';
     setStatus('CONNECTING');
     connectSocket();
@@ -429,54 +539,106 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
           // Guard: Only capture when camera stream is actively delivering frames with valid dimensions
           const canSendFrame = videoFrameInFlightRef.current === null && Date.now() >= videoRetryAfterRef.current;
           if (canSendFrame && !video.paused && !video.ended && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-            const scale = Math.min(1, 480 / video.videoWidth);
-            canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-            canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const frameBase64 = canvas.toDataURL('image/jpeg', 0.7); // 70% quality for clean landmark detection
-
-            const frameId = Math.round(performance.now());
-            videoFrameInFlightRef.current = frameId;
-            videoFrameWatchdogRef.current = window.setTimeout(() => {
-              if (!releaseVideoFrame(frameId)) return;
-              console.warn('Live Coach frame timed out waiting for acknowledgement or analysis:', frameId);
-              videoRetryAfterRef.current = Date.now() + 1000;
-              setRealtimeFeedback((current) => ({
-                ...current,
-                hint: 'Visual analysis did not respond; retrying with a fresh frame and keeping previous measurements.',
-              }));
-            }, 15000);
-            if (!firstFrameSentRef.current) {
-              firstFrameSentRef.current = true;
-              setRealtimeFeedback((current) => ({ ...current, hint: 'Camera frame sent; waiting for landmark analysis.' }));
-            }
-            console.info('Live Coach frame sent:', { frameId, width: canvas.width, height: canvas.height });
-            socketRef.current.emit('video_frame', {
-              session_id: sessionId,
-              frame: frameBase64,
-              frame_id: frameId,
-            }, (ack: any) => {
-              if (videoFrameInFlightRef.current !== frameId) return;
-              if (ack?.dropped === true) {
-                const retryDelay = typeof ack.retry_after_ms === 'number' ? ack.retry_after_ms : 500;
-                videoRetryAfterRef.current = Date.now() + Math.max(250, retryDelay);
-                releaseVideoFrame(frameId);
-                setRealtimeFeedback((current) => ({
-                  ...current,
-                  hint: ack.message || 'Visual analysis is catching up; keeping the last measurements.',
-                }));
-                console.warn('Live Coach frame rejected:', { frameId, reason: ack.reason });
+            let frameId: number | null = null;
+            let requestDispatched = false;
+            try {
+              const scale = Math.min(1, 384 / Math.max(video.videoWidth, video.videoHeight));
+              canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+              canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+              const frameBase64 = canvas.toDataURL('image/jpeg', 0.65);
+              if (!frameBase64.startsWith('data:image/jpeg;base64,') || frameBase64.length < 100) {
+                console.debug('Skipping an empty or unavailable Live Coach video frame.');
                 return;
               }
-              if (ack?.accepted === true) {
-                console.info('Live Coach frame acknowledged; waiting for analysis:', frameId);
-              } else {
-                console.warn('Live Coach frame acknowledgement had no accepted status:', frameId, ack);
-              }
-            });
+
+              const capturedFrameId = Math.round(performance.now());
+              frameId = capturedFrameId;
+              videoFrameInFlightRef.current = capturedFrameId;
+              videoFrameWatchdogRef.current = window.setTimeout(() => {
+                if (!releaseVideoFrame(capturedFrameId)) return;
+                console.warn('Live Coach frame timed out waiting for acknowledgement or analysis:', capturedFrameId);
+                videoRetryAfterRef.current = Date.now() + 1000;
+                setRealtimeFeedback((current) => {
+                  const metricStale = staleMetricFlags(current);
+                  return {
+                    ...current,
+                    analysisStatus: current.analysisStatus === 'server_error'
+                      ? 'server_error'
+                      : current.lastFeedbackAt === null ? 'server_error' : 'stale',
+                    measurementsStale: Object.values(metricStale).some(Boolean),
+                    metricStale,
+                    hint: current.lastFeedbackAt === null
+                      ? 'Visual analysis did not respond; retrying with a fresh frame.'
+                      : 'Visual analysis has paused; retaining the last valid measurements as stale.',
+                  };
+                });
+              }, 8000);
+              setRealtimeFeedback((current) => ({
+                ...current,
+                analysisStatus: 'processing',
+                hint: current.lastFeedbackAt === null
+                  ? 'Initializing visual analysis; waiting for landmark measurements.'
+                  : 'Analyzing a fresh frame; retaining the last valid measurements.',
+              }));
+              console.info('Live Coach frame sent:', { frameId: capturedFrameId, width: canvas.width, height: canvas.height });
+              socketRef.current.emit('video_frame', {
+                session_id: sessionId,
+                frame: frameBase64,
+                frame_id: capturedFrameId,
+              }, (ack: any) => {
+                let keepInFlight = false;
+                try {
+                  if (videoFrameInFlightRef.current !== capturedFrameId) return;
+                  if (ack?.dropped === true) {
+                    const retryDelay = Number.isFinite(ack.retry_after_ms) ? ack.retry_after_ms : 750;
+                    videoRetryAfterRef.current = Date.now() + Math.max(250, retryDelay);
+                    const isBusy = ack.reason === 'busy';
+                    setRealtimeFeedback((current) => ({
+                      ...current,
+                      analysisStatus: isBusy ? 'processing' : 'server_error',
+                      hint: typeof ack.message === 'string'
+                        ? ack.message
+                        : isBusy
+                          ? 'The server is finishing a previous frame; retrying shortly.'
+                          : 'The server could not accept this frame; retrying with a fresh one.',
+                    }));
+                    console.warn('Live Coach frame rejected:', { frameId: capturedFrameId, reason: ack.reason });
+                    return;
+                  }
+                  if (ack?.accepted === true) {
+                    keepInFlight = true;
+                    console.info('Live Coach frame acknowledged; waiting for analysis:', capturedFrameId);
+                    return;
+                  }
+                  videoRetryAfterRef.current = Date.now() + 1000;
+                  setRealtimeFeedback((current) => ({
+                    ...current,
+                    analysisStatus: 'server_error',
+                    hint: 'The server acknowledgement was incomplete; retrying with a fresh frame.',
+                  }));
+                  console.warn('Live Coach frame acknowledgement had no accepted status:', capturedFrameId, ack);
+                } finally {
+                  if (!keepInFlight) releaseVideoFrame(capturedFrameId);
+                }
+              });
+              requestDispatched = true;
+            } catch (captureError) {
+              console.warn('Skipping unavailable Live Coach frame:', captureError);
+              videoRetryAfterRef.current = Date.now() + 500;
+              setRealtimeFeedback((current) => ({
+                ...current,
+                analysisStatus: current.lastFeedbackAt === null ? 'initializing' : current.analysisStatus,
+                hint: current.lastFeedbackAt === null
+                  ? 'Waiting for a readable video frame.'
+                  : current.hint,
+              }));
+            } finally {
+              if (!requestDispatched && frameId !== null) releaseVideoFrame(frameId);
+            }
           }
         }
-      }, 300); // Maximum 3.3 frames per second; slower analysis remains backpressured.
+      }, 500); // Cap frame submission at 2 fps for constrained inference workers.
 
       // Uploaded recordings are analyzed visually and do not request live microphone access.
       if (videoOnly || !micEnabled) {
@@ -656,6 +818,44 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       mediaRecorderRef.current = null;
     };
   }, [status === 'STREAMING' || status === 'INTERRUPTED_Q&A', sessionId, videoRef, videoOnly, micEnabled, micRetryKey]);
+
+  useEffect(() => {
+    if (status !== 'STREAMING' && status !== 'INTERRUPTED_Q&A') return;
+    const freshnessTimer = window.setInterval(() => {
+      const now = Date.now();
+      setRealtimeFeedback((current) => {
+        const lastActivityAt = current.lastFeedbackAt ?? visualAnalysisStartedAtRef.current;
+        if (
+          current.analysisStatus === 'stale'
+          || (current.analysisStatus === 'server_error' && (current.measurementsStale || current.lastFeedbackAt === null))
+          || lastActivityAt === null
+          || now - lastActivityAt < 5000
+        ) {
+          return current;
+        }
+        const metricStale = staleMetricFlags(current);
+        const hasMeasurements = current.eyeContact !== null
+          || current.posture !== null
+          || current.headMovement !== null
+          || current.confidence !== null
+          || current.facialBlendshapes !== null;
+        return {
+          ...current,
+          analysisStatus: current.analysisStatus === 'server_error'
+            ? 'server_error'
+            : hasMeasurements ? 'stale' : 'server_error',
+          metricStale,
+          measurementsStale: Object.values(metricStale).some(Boolean),
+          hint: hasMeasurements
+            ? current.analysisStatus === 'server_error'
+              ? current.hint
+              : 'No visual feedback for 5 seconds; displaying the last valid measurements as stale.'
+            : 'Visual analysis has not returned measurements after 5 seconds. Check the camera and server connection.',
+        };
+      });
+    }, 1000);
+    return () => window.clearInterval(freshnessTimer);
+  }, [status, sessionId]);
 
   // Cleanup on unmount
   useEffect(() => {

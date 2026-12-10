@@ -56,6 +56,12 @@
 
 /* Metrics */
 .lc-side { display: flex; flex-direction: column; gap: 1.2rem; }
+.lc-analysis-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding: .8rem 1rem; border: 1px solid rgba(99,102,241,.4); border-radius: 12px; background: rgba(79,70,229,.12); color: var(--text-main); font-size: .85rem; line-height: 1.4; }
+.lc-analysis-status--ready { border-color: rgba(16,185,129,.45); background: rgba(16,185,129,.08); }
+.lc-analysis-status--server_error { border-color: rgba(239,68,68,.5); background: rgba(239,68,68,.1); }
+.lc-analysis-status--stale { border-color: rgba(245,158,11,.55); background: rgba(245,158,11,.1); }
+.lc-analysis-status strong, .lc-metric-stale { color: #b45309; font-size: .72rem; font-weight: 700; }
+.lc-metric-stale { display: inline-block; margin: .25rem 0; padding: .08rem .4rem; border-radius: 99px; background: rgba(245,158,11,.15); }
 .lc-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: .75rem; }
 .lc-metric { padding: 1.1rem; border-radius: 18px; background: linear-gradient(145deg, rgba(30,41,90,0.5), rgba(12,18,48,0.75)); border: 1px solid rgba(99,102,241,0.4); box-shadow: 0 0 16px rgba(99,102,241,0.1); }
 .lc-metric-top { display: flex; align-items: center; gap: 0.7rem; }
@@ -90,6 +96,10 @@
 
 :root.light-theme .lc-camera-card, :root.light-theme .lc-metric, :root.light-theme .lc-start-card, :root.light-theme .lc-feature, :root.light-theme .lc-reminders { background: linear-gradient(145deg, #ffffff, #f1f0ff); border-color: rgba(139,92,246,0.3); box-shadow: 0 4px 16px rgba(99,102,241,0.1); }
 :root.light-theme .lc-chip { color: #4338ca; }
+:root.light-theme .lc-analysis-status { color: #1e293b; }
+:root.light-theme .lc-analysis-status--ready { color: #065f46; }
+:root.light-theme .lc-analysis-status--server_error { color: #991b1b; }
+:root.light-theme .lc-analysis-status--stale, :root.light-theme .lc-metric-stale { color: #92400e; }
 
 @media (max-width: 1000px) {
   .lc-main { grid-template-columns: 1fr; }
