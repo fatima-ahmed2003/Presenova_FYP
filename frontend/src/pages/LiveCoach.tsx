@@ -15,20 +15,34 @@ import './LiveCoachMockup.css';
  */
 
 // Small circular progress ring used on the metric cards
-const Ring: React.FC<{ value: number }> = ({ value }) => {
-  const v = Math.max(0, Math.min(100, Number(value) || 0));
-  const color = v >= 80 ? '#10b981' : v >= 60 ? '#fbbf24' : '#ef4444';
+const validPercentage = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
+    ? value
+    : null;
+
+const reportPercentage = (value: unknown) => {
+  const score = validPercentage(value);
+  return score === null ? 'N/A' : `${Math.round(score)}%`;
+};
+
+const scoreLabel = (value: number) => value >= 80 ? 'Strong' : value >= 60 ? 'Developing' : 'Needs attention';
+
+const Ring: React.FC<{ value: number; stale?: boolean }> = ({ value, stale = false }) => {
+  const v = validPercentage(value);
+  if (v === null) return null;
+  const tone = stale ? 'neutral' : v >= 80 ? 'high' : v >= 60 ? 'medium' : 'low';
   const r = 24;
   const c = 2 * Math.PI * r;
   return (
-    <svg width="64" height="64" viewBox="0 0 60 60" className="lc-ring">
+    <svg width="64" height="64" viewBox="0 0 60 60" className="lc-ring" aria-hidden="true">
       <circle cx="30" cy="30" r={r} fill="none" stroke="rgba(129,140,248,0.2)" strokeWidth="5" />
       <circle
+        className={`lc-ring-value lc-ring-value--${tone}`}
         cx="30"
         cy="30"
         r={r}
         fill="none"
-        stroke={color}
+        stroke="currentColor"
         strokeWidth="5"
         strokeLinecap="round"
         strokeDasharray={c}
@@ -37,6 +51,42 @@ const Ring: React.FC<{ value: number }> = ({ value }) => {
         style={{ transition: 'stroke-dashoffset 0.6s ease' }}
       />
     </svg>
+  );
+};
+
+interface MetricCardProps {
+  title: string;
+  value: number | null;
+  stale: boolean;
+  description: string;
+  icon: React.ReactNode;
+}
+
+const MetricCard: React.FC<MetricCardProps> = ({ title, value, stale, description, icon }) => {
+  const score = validPercentage(value);
+  const isStale = stale && score !== null;
+  const tone = score === null || isStale ? 'neutral' : score >= 80 ? 'high' : score >= 60 ? 'medium' : 'low';
+  const stateLabel = score === null ? 'Unavailable' : isStale ? 'Stale · last valid' : 'Live';
+  const qualityLabel = score === null ? '' : ` · ${scoreLabel(score)}`;
+
+  return (
+    <article
+      className={`lc-metric lc-metric--${tone}`}
+      aria-label={`${title}: ${score === null ? 'unavailable' : `${isStale ? 'last valid ' : ''}${Math.round(score)} percent, ${stateLabel}${qualityLabel}`}`}
+    >
+      <div className="lc-metric-top">
+        <div className="lc-metric-icon" aria-hidden="true">{icon}</div>
+        <div className="lc-metric-text">
+          <div className="lc-metric-num">{score === null ? 'N/A' : `${isStale ? 'Last ' : ''}${Math.round(score)}%`}</div>
+          <div className={`lc-metric-state lc-metric-state--${score === null ? 'unavailable' : isStale ? 'stale' : 'live'}`}>
+            {stateLabel}{qualityLabel}
+          </div>
+          <div className="lc-metric-name">{title}</div>
+        </div>
+        {score !== null && <Ring value={score} stale={isStale} />}
+      </div>
+      <p className="lc-metric-description">{description}</p>
+    </article>
   );
 };
 
@@ -63,14 +113,22 @@ const BLENDSHAPE_LABELS: Record<string, string> = {
   jawOpen: 'Jaw opening', mouthPressLeft: 'Mouth press (L)', mouthPressRight: 'Mouth press (R)',
 };
 
+const formatBlendshapeName = (name: string) => {
+  const sideAdjusted = name
+    .replace(/Left$/, ' (Left)')
+    .replace(/Right$/, ' (Right)')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  return sideAdjusted.charAt(0).toUpperCase() + sideAdjusted.slice(1);
+};
+
 const formatBlendshapeReport = (values?: Record<string, number> | null) => {
   if (!values) return 'N/A';
   const entries = Object.entries(values)
-    .filter(([, value]) => Number.isFinite(value))
+    .filter(([, value]) => Number.isFinite(value) && value >= 0 && value <= 1)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 3);
   return entries.length
-    ? entries.map(([name, value]) => `${BLENDSHAPE_LABELS[name] || name}: ${Math.round(value)}%`).join(' · ')
+    ? entries.map(([name, value]) => `${BLENDSHAPE_LABELS[name] || formatBlendshapeName(name)}: ${Math.round(value * 100)}%`).join(' · ')
     : 'N/A';
 };
 
@@ -109,12 +167,14 @@ const LiveCoach: React.FC = () => {
   const timerRef = useRef<any>(null);
   const sessionStartedAtRef = useRef<number | null>(null);
   const finishRef = useRef<() => void>(() => undefined);
-  const previousTipKeyRef = useRef('');
   const warningCandidateRef = useRef<{ key: string; message: string; timer: number } | null>(null);
 
   const {
     status,
     sessionId,
+    connectionStatus,
+    connectionError,
+    retryConnection,
     currentQuestion,
     realtimeFeedback,
     micActive,
@@ -265,8 +325,12 @@ const LiveCoach: React.FC = () => {
     const hasTrackingProxy = dataQuality?.has_tracking_proxy ?? (dataQuality?.has_video_metrics !== false);
     const hasQnaScores = dataQuality?.has_qna_scores ?? (v1Report.session_metrics?.interruptions_handled ?? 0) > 0;
     const hasOverallScore = !v1Report.insufficient_data;
-    const categoryScore = (score: number | null | undefined, available: boolean): number | string =>
-      hasOverallScore && available && score !== null && score !== undefined ? score : 'N/A';
+    const categoryScore = (score: number | null | undefined, available: boolean): number | string => {
+      const validScore = validPercentage(score);
+      return hasOverallScore && available && validScore !== null ? Math.round(validScore) : 'N/A';
+    };
+    const overallScore = validPercentage(v1Report.overall_score);
+    const speakingPace = v1Report.session_metrics?.avg_wpm;
 
     const categoryScores = [
       { name: 'Structure', v1: categoryScore(v1Report.category_scores?.Structure, hasAudioMetrics), v2: categoryScore(v1Report.category_scores?.Structure, hasAudioMetrics) },
@@ -277,23 +341,23 @@ const LiveCoach: React.FC = () => {
     ];
 
     const additionalMetrics = [
-      { label: 'Camera-Facing Gaze (Approx.)', v1: hasGazeMetrics && v1Report.session_metrics?.avg_eye_contact != null ? `${v1Report.session_metrics.avg_eye_contact}%` : 'N/A', v2: hasGazeMetrics && v1Report.session_metrics?.avg_eye_contact != null ? `${v1Report.session_metrics.avg_eye_contact}%` : 'N/A', change: '' },
-      { label: 'Upper-Body Posture Estimate', v1: hasPostureMetrics && v1Report.session_metrics?.avg_posture != null ? `${v1Report.session_metrics.avg_posture}%` : 'N/A', v2: hasPostureMetrics && v1Report.session_metrics?.avg_posture != null ? `${v1Report.session_metrics.avg_posture}%` : 'N/A', change: '' },
-      { label: 'Visual Tracking Proxy', v1: hasTrackingProxy && v1Report.session_metrics?.avg_confidence != null ? `${v1Report.session_metrics.avg_confidence}%` : 'N/A', v2: hasTrackingProxy && v1Report.session_metrics?.avg_confidence != null ? `${v1Report.session_metrics.avg_confidence}%` : 'N/A', change: '' },
+      { label: 'Camera-Facing Gaze (Approx.)', v1: hasGazeMetrics ? reportPercentage(v1Report.session_metrics?.avg_eye_contact) : 'N/A', v2: hasGazeMetrics ? reportPercentage(v1Report.session_metrics?.avg_eye_contact) : 'N/A', change: '' },
+      { label: 'Upper-Body Posture Estimate', v1: hasPostureMetrics ? reportPercentage(v1Report.session_metrics?.avg_posture) : 'N/A', v2: hasPostureMetrics ? reportPercentage(v1Report.session_metrics?.avg_posture) : 'N/A', change: '' },
+      { label: 'Visual Tracking Proxy', v1: hasTrackingProxy ? reportPercentage(v1Report.session_metrics?.avg_confidence) : 'N/A', v2: hasTrackingProxy ? reportPercentage(v1Report.session_metrics?.avg_confidence) : 'N/A', change: '' },
       { label: 'Facial Blendshape Coefficients', v1: formatBlendshapeReport(v1Report.session_metrics?.avg_facial_blendshapes), v2: formatBlendshapeReport(v1Report.session_metrics?.avg_facial_blendshapes), change: '' },
       { label: 'Vocal Pitch Dynamics', v1: 'N/A', v2: 'N/A', change: '' },
-      { label: 'Speaking Pace', v1: hasAudioMetrics && v1Report.session_metrics?.avg_wpm != null ? `${v1Report.session_metrics.avg_wpm} WPM` : 'N/A', v2: hasAudioMetrics && v1Report.session_metrics?.avg_wpm != null ? `${v1Report.session_metrics.avg_wpm} WPM` : 'N/A', change: '' },
+      { label: 'Speaking Pace', v1: hasAudioMetrics && typeof speakingPace === 'number' && Number.isFinite(speakingPace) ? `${Math.round(speakingPace)} WPM` : 'N/A', v2: hasAudioMetrics && typeof speakingPace === 'number' && Number.isFinite(speakingPace) ? `${Math.round(speakingPace)} WPM` : 'N/A', change: '' },
       { label: 'Filler Words Count', v1: hasAudioMetrics && v1Report.session_metrics?.total_fillers != null ? `${v1Report.session_metrics.total_fillers}` : 'N/A', v2: hasAudioMetrics && v1Report.session_metrics?.total_fillers != null ? `${v1Report.session_metrics.total_fillers}` : 'N/A', change: '' },
-      { label: 'Face-Frame Coverage', v1: dataQuality?.video_frames_received ? `${dataQuality.video_frames_with_face ?? 0}/${dataQuality.video_frames_received} (${dataQuality.valid_frame_coverage ?? 0}%)` : 'N/A', v2: dataQuality?.video_frames_received ? `${dataQuality.video_frames_with_face ?? 0}/${dataQuality.video_frames_received} (${dataQuality.valid_frame_coverage ?? 0}%)` : 'N/A', change: '' },
+      { label: 'Face-Frame Coverage', v1: dataQuality?.video_frames_received ? `${dataQuality.video_frames_with_face ?? 0}/${dataQuality.video_frames_received} (${reportPercentage(dataQuality.valid_frame_coverage)})` : 'N/A', v2: dataQuality?.video_frames_received ? `${dataQuality.video_frames_with_face ?? 0}/${dataQuality.video_frames_received} (${reportPercentage(dataQuality.valid_frame_coverage)})` : 'N/A', change: '' },
       { label: 'Questions Handled', v1: `${v1Report.session_metrics?.interruptions_handled ?? 0}`, v2: `${v1Report.session_metrics?.interruptions_handled ?? 0}`, change: '' },
     ];
 
     downloadProgressReportPDF({
       title: 'Live Presentation Report',
       documentName: v1Topic || v1Report.topic || 'Live Practice Session',
-      v1Score: hasOverallScore ? v1Report.overall_score : 'N/A',
-      v2Score: hasOverallScore ? v1Report.overall_score : 'N/A',
-      gain: hasOverallScore ? 0 : 'N/A',
+      v1Score: hasOverallScore && overallScore !== null ? Math.round(overallScore) : 'N/A',
+      v2Score: hasOverallScore && overallScore !== null ? Math.round(overallScore) : 'N/A',
+      gain: hasOverallScore && overallScore !== null ? 0 : 'N/A',
       categoryScores,
       synthesis: v1Report.detailed_feedback || 'Your live presentation session has been analyzed.',
       improvements: v1Report.recommendations || [],
@@ -332,22 +396,36 @@ const LiveCoach: React.FC = () => {
     : !!stream && stream.getVideoTracks().some((t) => t.readyState === 'live'));
   const micOn = micActive;
 
-  const eye = realtimeFeedback.eyeContact;
-  const pos = realtimeFeedback.posture;
-  const conf = realtimeFeedback.confidence;
-  const headMovement = realtimeFeedback.headMovement;
+  const eye = validPercentage(realtimeFeedback.eyeContact);
+  const pos = validPercentage(realtimeFeedback.posture);
+  const conf = validPercentage(realtimeFeedback.confidence);
+  const headMovement = validPercentage(realtimeFeedback.headMovement);
   const facialBlendshapes = realtimeFeedback.facialBlendshapes;
-  const gazeAvailable = realtimeFeedback.eyeContact !== null;
-  const postureAvailable = realtimeFeedback.posture !== null;
-  const headMovementAvailable = headMovement !== null;
-  const trackingProxyAvailable = realtimeFeedback.confidence !== null;
   const isMeasurementsStale = realtimeFeedback.measurementsStale;
   const facialBlendshapeEntries = Object.entries(facialBlendshapes || {})
+    .filter(([, value]) => Number.isFinite(value) && value >= 0 && value <= 1)
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 3);
-  const facialBlendshapeReadout = facialBlendshapeEntries
-    .map(([name, value]) => `${BLENDSHAPE_LABELS[name] || name}: ${Math.round(value * 100)}%`)
-    .join(' · ');
+    .slice(0, 4);
+  const hasBlendshapeMeasurement = facialBlendshapeEntries.length > 0;
+  const hasCurrentMeasurement =
+    (eye !== null && !realtimeFeedback.metricStale.eyeContact)
+    || (pos !== null && !realtimeFeedback.metricStale.posture)
+    || (headMovement !== null && !realtimeFeedback.metricStale.headMovement)
+    || (conf !== null && !realtimeFeedback.metricStale.confidence)
+    || (hasBlendshapeMeasurement && !realtimeFeedback.metricStale.facialBlendshapes);
+  const hasStaleMeasurement = isMeasurementsStale
+    || realtimeFeedback.metricStale.eyeContact
+    || realtimeFeedback.metricStale.posture
+    || realtimeFeedback.metricStale.headMovement
+    || realtimeFeedback.metricStale.confidence
+    || realtimeFeedback.metricStale.facialBlendshapes;
+  const visualState = hasCurrentMeasurement
+    ? 'live'
+    : realtimeFeedback.analysisStatus === 'initializing' || realtimeFeedback.lastFeedbackAt === null
+      ? 'initializing'
+      : hasStaleMeasurement
+        ? 'stale'
+        : 'unavailable';
 
   const reminders = ['Maintain eye contact', 'Keep good posture', 'Avoid filler words', 'Speak at a steady pace', 'Stay centered'];
 
@@ -363,6 +441,7 @@ const LiveCoach: React.FC = () => {
     ];
     const candidate = ['STREAMING', 'INTERRUPTED_Q&A'].includes(status)
       ? measurements.find((metric) => metric.calibrated && metric.value !== null
+        && !realtimeFeedback.metricStale[metric.key === 'gaze' ? 'eyeContact' : metric.key === 'posture' ? 'posture' : 'headMovement']
         && metric.confidence !== null && metric.confidence >= 70
         && metric.value < (metric.key === existingKey ? 45 : 35))
       : undefined;
@@ -390,62 +469,40 @@ const LiveCoach: React.FC = () => {
     if (status !== 'STREAMING' && status !== 'INTERRUPTED_Q&A') return;
     const refreshTip = () => {
       const metrics = feedbackRef.current;
-      const candidates: { key: string; title: string; body: string }[] = [];
+      const gazeIsFresh = metrics.eyeContact !== null
+        && !metrics.metricStale.eyeContact
+        && metrics.metricConfidence.eyeContact !== null
+        && metrics.metricConfidence.eyeContact >= 70;
+      const postureIsFresh = metrics.posture !== null
+        && !metrics.metricStale.posture
+        && metrics.metricConfidence.posture !== null
+        && metrics.metricConfidence.posture >= 70;
+      const headIsFresh = metrics.headMovement !== null
+        && !metrics.metricStale.headMovement
+        && metrics.metricConfidence.headMovement !== null
+        && metrics.metricConfidence.headMovement >= 70;
+
+      let tip = { key: 'keep-ready', title: 'Stay camera-ready', body: 'Keep your face comfortably in frame while the live measurements update.' };
       if (metrics.gazeCalibrationStatus === 'calibrating') {
-        candidates.push(
-          { key: 'calibration_a', title: 'Gaze calibration', body: 'Look toward the camera lens while calibration completes.' },
-          { key: 'calibration_b', title: 'Hold your gaze', body: 'Keep looking toward the camera for a few seconds.' },
-        );
-      } else if (!metrics.faceDetected) {
-        candidates.push(
-          { key: 'face_a', title: 'Face not detected', body: 'Move into the frame and improve the light on your face.' },
-          { key: 'face_b', title: 'Adjust the camera', body: 'Center your face in view and keep the lens unobstructed.' },
-        );
-      } else {
-        if (metrics.eyeContact !== null) candidates.push(...(metrics.eyeContact < 65
-          ? [
-            { key: 'gaze_low_a', title: 'Camera-facing gaze', body: 'Bring your gaze back toward the camera when addressing your audience.' },
-            { key: 'gaze_low_b', title: 'Address the lens', body: 'Look toward the camera while making your main points.' },
-          ]
-          : [
-            { key: 'gaze_good_a', title: 'Camera-facing gaze', body: 'Your recent gaze estimate is steady; keep addressing the camera.' },
-            { key: 'gaze_good_b', title: 'Gaze consistency', body: 'Your measured gaze is holding near its calibrated position.' },
-          ]));
-        if (metrics.posture !== null) candidates.push(...(metrics.posture < 65
-          ? [
-            { key: 'posture_low_a', title: 'Upper-body posture', body: 'Level your shoulders and keep your torso upright.' },
-            { key: 'posture_low_b', title: 'Shoulder alignment', body: 'Adjust your shoulders to sit level in the frame.' },
-          ]
-          : [
-            { key: 'posture_good_a', title: 'Upper-body posture', body: 'Your measured upper-body alignment is holding steady.' },
-            { key: 'posture_good_b', title: 'Posture consistency', body: 'Your shoulders and torso remain well aligned in recent frames.' },
-          ]));
-        if (metrics.headMovement !== null) candidates.push(...(metrics.headMovement < 65
-          ? [
-            { key: 'head_low_a', title: 'Head steadiness', body: 'Try reducing repeated head turns while speaking to the camera.' },
-            { key: 'head_low_b', title: 'Head pose variation', body: 'Keep your head orientation steadier for the next few seconds.' },
-          ]
-          : [
-            { key: 'head_good_a', title: 'Head steadiness', body: 'Your head pose has stayed steady across recent frames.' },
-            { key: 'head_good_b', title: 'Head pose control', body: 'Your measured head movement is low over the rolling window.' },
-          ]));
-        if (candidates.length === 0) candidates.push(
-          { key: 'metrics_wait_a', title: 'Keep in frame', body: 'Stay centered while visual measurements become available.' },
-          { key: 'metrics_wait_b', title: 'Improve visibility', body: 'Keep your face and upper body clearly visible to the camera.' },
-        );
+        tip = { key: 'calibration', title: 'Gaze calibration', body: 'Look toward the camera lens while calibration completes.' };
+      } else if (metrics.analysisStatus === 'face_not_detected' && !metrics.faceDetected) {
+        tip = { key: 'face-missing', title: 'Face not detected', body: 'Center your face in frame and improve the light if needed.' };
+      } else if (metrics.analysisStatus === 'upper_body_not_visible') {
+        tip = { key: 'posture-visibility', title: 'Show your upper body', body: 'Move back slightly so your shoulders and hips are visible.' };
+      } else if (postureIsFresh && metrics.posture! < 65) {
+        tip = { key: 'posture-adjustment', title: 'Upper-body posture', body: 'Level your shoulders and keep your torso upright.' };
+      } else if (gazeIsFresh && metrics.eyeContact! < 65) {
+        tip = { key: 'gaze-adjustment', title: 'Camera-facing gaze', body: 'Bring your gaze back toward the lens when addressing your audience.' };
+      } else if (headIsFresh && metrics.headMovement! < 65) {
+        tip = { key: 'head-steady', title: 'Head steadiness', body: 'Try reducing repeated head turns while speaking.' };
+      } else if (metrics.analysisStatus === 'stale') {
+        tip = { key: 'metrics-stale', title: 'Measurements paused', body: 'Keep the camera active; the last readings are marked stale until fresh frames arrive.' };
       }
-      const lastKey = previousTipKeyRef.current;
-      let options = candidates.filter((candidate) => candidate.key !== lastKey);
-      if (!options.length) {
-        const previousTitle = liveTip.title;
-        options = candidates.filter((candidate) => candidate.title !== previousTitle);
-      }
-      const tip = options[Math.floor(Math.random() * options.length)] || candidates[0];
-      previousTipKeyRef.current = tip.key;
-      setLiveTip(tip);
+
+      setLiveTip((current) => current.key === tip.key ? current : tip);
     };
     refreshTip();
-    const interval = window.setInterval(refreshTip, 5000);
+    const interval = window.setInterval(refreshTip, 8000);
     return () => window.clearInterval(interval);
   }, [status]);
 
@@ -510,6 +567,10 @@ const LiveCoach: React.FC = () => {
                     <div className="lc-status-group">
                       <span className="lc-status"><i className={`lc-dot ${camOn ? 'on' : 'off'}`}></i> Camera {camOn ? 'On' : 'Off'}</span>
                       <span className="lc-status"><i className={`lc-dot ${micOn ? 'on' : 'off'}`}></i> Mic {micLoading ? 'Starting…' : micOn ? 'On' : 'Off'}</span>
+                      <span className={`lc-status lc-server-status lc-server-status--${connectionStatus}`}>
+                        <i className={`lc-dot ${connectionStatus === 'connected' ? 'on' : connectionStatus === 'connecting' || connectionStatus === 'reconnecting' ? 'pending' : 'off'}`} aria-hidden="true" />
+                        Server {connectionStatus === 'connected' ? 'Connected' : connectionStatus === 'connecting' ? 'Connecting' : connectionStatus === 'reconnecting' ? 'Reconnecting' : 'Disconnected'}
+                      </span>
                     </div>
                     <div className="lc-timer" title="Session duration (Target: 30 minutes)">
                       {formatTime(seconds)} <span>/ 30:00</span>
@@ -545,93 +606,103 @@ const LiveCoach: React.FC = () => {
                   </div>
                 </div>
 
+                {connectionStatus !== 'connected' && (
+                  <div className={`lc-connection-alert lc-connection-alert--${connectionStatus}`} role="status" aria-live="polite">
+                    <div>
+                      <strong>{connectionStatus === 'reconnecting' ? 'Reconnecting to Live Coach' : connectionStatus === 'connecting' ? 'Connecting to Live Coach' : 'Live Coach server disconnected'}</strong>
+                      <p>{connectionError || 'The browser is attempting to restore the server connection. Local visual analysis remains independent.'}</p>
+                    </div>
+                    <button className="lc-reconnect-btn" onClick={retryConnection}>Retry connection</button>
+                  </div>
+                )}
+
                 {/* Metrics column */}
                 <div className="lc-side">
                   <div
-                    className={`lc-analysis-status lc-analysis-status--${realtimeFeedback.analysisStatus}`}
+                    className={`lc-analysis-status lc-analysis-status--${visualState}`}
+                    data-state={visualState}
                     role="status"
                     aria-live="polite"
                   >
-                    <span>{realtimeFeedback.hint}</span>
-                    {isMeasurementsStale && <strong>Last valid measurements are stale</strong>}
+                    <div className="lc-analysis-heading">
+                      <span className={`lc-state-pill lc-state-pill--${visualState}`}>
+                        <i className="lc-state-dot" aria-hidden="true" />
+                        {visualState === 'live' ? 'Live' : visualState === 'stale' ? 'Stale' : visualState === 'initializing' ? 'Initializing' : 'Unavailable'}
+                      </span>
+                      {hasStaleMeasurement && <span className="lc-analysis-note">Retained readings are marked on their cards.</span>}
+                    </div>
+                    <p>{realtimeFeedback.hint}</p>
                   </div>
                   <div className="lc-metrics">
-                    <div className="lc-metric">
-                      <div className="lc-metric-top">
-                        <div className="lc-metric-icon">
-                          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-                        </div>
-                        <div className="lc-metric-text">
-                          <div className="lc-metric-num">{gazeAvailable && eye !== null ? `${eye}%` : 'N/A'}</div>
-                          {realtimeFeedback.metricStale.eyeContact && gazeAvailable && <span className="lc-metric-stale">Stale</span>}
-                          <div className="lc-metric-name">Camera-Facing Gaze (Approx.)</div>
-                        </div>
-                        {gazeAvailable && eye !== null && <Ring value={eye} />}
-                      </div>
-                      <p>{gazeAvailable ? 'Estimated from iris position relative to eye landmarks after lens-facing calibration.' : realtimeFeedback.gazeCalibrationStatus === 'calibrating' ? 'Look toward the camera lens briefly to calibrate gaze.' : realtimeFeedback.hint}</p>
-                    </div>
+                    <MetricCard
+                      title="Camera-Facing Gaze (Approx.)"
+                      value={eye}
+                      stale={realtimeFeedback.metricStale.eyeContact}
+                      description="Estimated from iris position relative to eye landmarks after lens-facing calibration."
+                      icon={<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>}
+                    />
+                    <MetricCard
+                      title="Upper-Body Posture"
+                      value={pos}
+                      stale={realtimeFeedback.metricStale.posture}
+                      description="Measured from shoulder tilt and head alignment when upper-body landmarks are visible."
+                      icon={<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="5" r="2"></circle><path d="M12 7v7M8 10l4-1 4 1M10 21l2-7 2 7"></path></svg>}
+                    />
+                    <MetricCard
+                      title="Head Steadiness"
+                      value={headMovement}
+                      stale={realtimeFeedback.metricStale.headMovement}
+                      description="Calculated from yaw and pitch variation across consecutive face frames."
+                      icon={<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v3M5.6 5.6l2.1 2.1M3 12h3M5.6 18.4l2.1-2.1M12 18v3M16.3 16.3l2.1 2.1M18 12h3M16.3 7.7l2.1-2.1"></path><circle cx="12" cy="12" r="4"></circle></svg>}
+                    />
+                    <MetricCard
+                      title="Visual Tracking Proxy"
+                      value={conf}
+                      stale={realtimeFeedback.metricStale.confidence}
+                      description="Estimated from valid facial or pose landmarks and continuity across frames."
+                      icon={<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>}
+                    />
 
-                    <div className="lc-metric">
+                    <article
+                      className={`lc-metric lc-metric--${hasBlendshapeMeasurement ? 'neutral' : 'unavailable'}`}
+                      aria-label={`Facial Blendshapes: ${hasBlendshapeMeasurement ? realtimeFeedback.metricStale.facialBlendshapes ? 'stale last valid measurements' : 'live model coefficients' : 'unavailable'}`}
+                    >
                       <div className="lc-metric-top">
-                        <div className="lc-metric-icon">
-                          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="5" r="2"></circle><path d="M12 7v7M8 10l4-1 4 1M10 21l2-7 2 7"></path></svg>
-                        </div>
-                        <div className="lc-metric-text">
-                          <div className="lc-metric-num">{postureAvailable && pos !== null ? `${pos}%` : 'N/A'}</div>
-                          {realtimeFeedback.metricStale.posture && postureAvailable && <span className="lc-metric-stale">Stale</span>}
-                          <div className="lc-metric-name">Upper-Body Posture</div>
-                        </div>
-                        {postureAvailable && pos !== null && <Ring value={pos} />}
-                      </div>
-                      <p>{postureAvailable ? 'Measured from shoulder tilt and head-to-shoulder alignment using visible shoulder and hip landmarks.' : realtimeFeedback.hint}</p>
-                    </div>
-
-                    <div className="lc-metric">
-                      <div className="lc-metric-top">
-                        <div className="lc-metric-icon">
-                          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v3M5.6 5.6l2.1 2.1M3 12h3M5.6 18.4l2.1-2.1M12 18v3M16.3 16.3l2.1 2.1M18 12h3M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="4"/></svg>
-                        </div>
-                        <div className="lc-metric-text">
-                          <div className="lc-metric-num">{headMovementAvailable && headMovement !== null ? `${headMovement}%` : 'N/A'}</div>
-                          {realtimeFeedback.metricStale.headMovement && headMovementAvailable && <span className="lc-metric-stale">Stale</span>}
-                          <div className="lc-metric-name">Head Steadiness</div>
-                        </div>
-                        {headMovementAvailable && headMovement !== null && <Ring value={headMovement} />}
-                      </div>
-                      <p>{headMovementAvailable ? 'Calculated from yaw and pitch variation in the rolling head-pose window.' : realtimeFeedback.hint}</p>
-                    </div>
-
-                    <div className="lc-metric">
-                      <div className="lc-metric-top">
-                        <div className="lc-metric-icon">
-                          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
-                        </div>
-                        <div className="lc-metric-text">
-                          <div className="lc-metric-num">{trackingProxyAvailable ? `${conf}%` : 'N/A'}</div>
-                          {realtimeFeedback.metricStale.confidence && trackingProxyAvailable && <span className="lc-metric-stale">Stale</span>}
-                          <div className="lc-metric-name">Visual Tracking Proxy</div>
-                        </div>
-                        {trackingProxyAvailable && conf !== null && <Ring value={conf} />}
-                      </div>
-                      <p>{trackingProxyAvailable ? 'Estimated from valid facial and pose landmarks and continuity across consecutive frames.' : realtimeFeedback.hint}</p>
-                    </div>
-
-                    <div className="lc-metric">
-                      <div className="lc-metric-top">
-                        <div className="lc-metric-icon">
+                        <div className="lc-metric-icon" aria-hidden="true">
                           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01"></path></svg>
                         </div>
                         <div className="lc-metric-text">
-                          <div className="lc-metric-num lc-emotion">{facialBlendshapes ? 'Measured' : 'N/A'}</div>
-                          {realtimeFeedback.metricStale.facialBlendshapes && facialBlendshapes && <span className="lc-metric-stale">Stale</span>}
+                          <div className="lc-metric-num lc-metric-availability">{hasBlendshapeMeasurement ? 'Measured' : 'N/A'}</div>
+                          <div className={`lc-metric-state lc-metric-state--${!hasBlendshapeMeasurement ? 'unavailable' : realtimeFeedback.metricStale.facialBlendshapes ? 'stale' : 'live'}`}>
+                            {!hasBlendshapeMeasurement ? 'Unavailable' : realtimeFeedback.metricStale.facialBlendshapes ? 'Stale · last valid' : 'Live coefficients'}
+                          </div>
                           <div className="lc-metric-name">Facial Blendshapes</div>
                         </div>
                       </div>
-                      <p>{facialBlendshapes ? facialBlendshapeReadout || 'Measured coefficients are below 5%.' : realtimeFeedback.hint}</p>
-                    </div>
+                      {hasBlendshapeMeasurement ? (
+                        <div className={`lc-blendshape-list ${realtimeFeedback.metricStale.facialBlendshapes ? 'is-stale' : ''}`}>
+                          {facialBlendshapeEntries.map(([name, value]) => {
+                            const percentage = Math.round(value * 100);
+                            return (
+                              <div className="lc-blendshape-item" key={name}>
+                                <div className="lc-blendshape-label">
+                                  <span>{BLENDSHAPE_LABELS[name] || formatBlendshapeName(name)}</span>
+                                  <strong>{percentage}%</strong>
+                                </div>
+                                <div className="lc-blendshape-track" role="progressbar" aria-label={formatBlendshapeName(name)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentage}>
+                                  <span style={{ width: `${value * 100}%` }} />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="lc-metric-description">Facial movement coefficients are unavailable until face landmarks are detected.</p>
+                      )}
+                    </article>
                   </div>
 
-                  <div className="lc-tip" key={liveTip.key}>
+                  <div className="lc-tip">
                     <div className="lc-tip-icon">
                       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V17h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2Z"></path></svg>
                     </div>
@@ -674,8 +745,9 @@ const LiveCoach: React.FC = () => {
           {status === 'CONNECTING' && (
             <div className="generating-card fadeIn" role="status" aria-live="polite">
               <div className="spinner-hud"></div>
-              <h2>Connecting to Live Coach</h2>
-              <p>Starting the session and preparing camera and microphone controls…</p>
+              <h2>{connectionStatus === 'reconnecting' ? 'Reconnecting to Live Coach' : 'Connecting to Live Coach'}</h2>
+              <p>{connectionError || 'Starting the session and preparing camera and microphone controls…'}</p>
+              {connectionStatus !== 'connected' && <button className="lc-reconnect-btn" onClick={retryConnection}>Retry connection</button>}
             </div>
           )}
 

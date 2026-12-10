@@ -4,6 +4,7 @@ import { API_BASE_URL, submitPresentationSession } from '../services/api';
 import type { LiveVisionAnalyzer, LiveVisionMetrics } from '../services/liveVision';
 
 export type SessionStatus = 'IDLE' | 'CONNECTING' | 'STREAMING' | 'INTERRUPTED_Q&A' | 'REPORT_GENERATING' | 'FINISHED';
+export type LiveConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 export type VisualAnalysisStatus =
   | 'initializing'
   | 'processing'
@@ -104,6 +105,8 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   const [historySummary, setHistorySummary] = useState<any>(null);
   const [finalReport, setFinalReport] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
+  const [connectionStatus, setConnectionStatus] = useState<LiveConnectionStatus>('disconnected');
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   // FIX: true until the backend tells us otherwise, so we don't flash a
   // warning before session_started arrives. Reflects whether GROQ_API_KEY is
   // configured server-side (speech-to-text availability for WPM/fillers/pitch).
@@ -349,6 +352,9 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
     if (statusRef.current !== 'CONNECTING') return;
     clearSessionStartTimer();
     pendingStartRef.current = null;
+    socketRef.current?.disconnect();
+    socketRef.current = null;
+    setConnectionStatus('disconnected');
     statusRef.current = 'IDLE';
     setError(message);
     setStatus('IDLE');
@@ -382,7 +388,18 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
 
   // Initialize socket connection
   const connectSocket = () => {
-    if (socketRef.current) return;
+    if (socketRef.current) {
+      if (socketRef.current.connected) {
+        setConnectionStatus('connected');
+      } else {
+        setConnectionStatus('reconnecting');
+        socketRef.current.connect();
+      }
+      return;
+    }
+
+    setConnectionStatus('connecting');
+    setConnectionError(null);
 
     const socketHost = API_BASE_URL.startsWith('http')
       ? API_BASE_URL.replace(/\/api\/?$/, '')
@@ -400,7 +417,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       transports: isLocalDev || isPresenovaAndroidApp ? ['polling', 'websocket'] : ['websocket', 'polling'],
       upgrade: !isLocalDev,
       reconnection: true,
-      reconnectionAttempts: 20,
+      reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
       timeout: 15000,
@@ -408,6 +425,8 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
 
     socket.on('connect', () => {
       console.log('Connected to live session socket namespace');
+      setConnectionStatus('connected');
+      setConnectionError(null);
       const pending = pendingStartRef.current;
       if (pending) emitStartSession(socket, pending.attempt);
       else if (latestVisualMetricsRef.current) reportVisualMetrics(latestVisualMetricsRef.current, true);
@@ -525,33 +544,24 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
 
     socket.on('disconnect', (reason: string) => {
       console.log('Socket disconnected:', reason);
-      setRealtimeFeedback((current) => {
-        const metricStale = staleMetricFlags(current);
-        return {
-          ...current,
-          analysisStatus: 'server_error',
-          metricStale,
-          measurementsStale: Object.values(metricStale).some(Boolean),
-          hint: 'Browser visual analysis continues; session metrics will sync when the connection returns.',
-        };
-      });
       if (statusRef.current === 'CONNECTING' || statusRef.current === 'STREAMING' || statusRef.current === 'INTERRUPTED_Q&A') {
-        if (statusRef.current === 'CONNECTING') {
-          failSessionStart('Connection to Live Coach was interrupted before the session started. Please retry.');
-        } else {
-          setError('Lost real-time connection to the live coach server. Reconnecting...');
-        }
+        setConnectionStatus('reconnecting');
+        setConnectionError('Connection lost. Reconnecting to Live Coach; browser visual tracking continues.');
+        if (reason === 'io server disconnect') socket.connect();
+      } else {
+        setConnectionStatus('disconnected');
       }
     });
 
     socket.on('connect_error', (err: any) => {
       console.error('Socket connection error:', err);
       if (statusRef.current === 'CONNECTING' || statusRef.current === 'STREAMING' || statusRef.current === 'INTERRUPTED_Q&A') {
-        if (statusRef.current === 'CONNECTING') {
-          failSessionStart('Unable to connect to the Live Coach server. Check your connection and retry.');
-        } else {
-          setError('Unable to reach the live coach server. Please check your connection.');
-        }
+        setConnectionStatus('reconnecting');
+        setConnectionError(
+          typeof err?.message === 'string' && err.message
+            ? `Live Coach server connection failed (${err.message}). Retrying automatically.`
+            : 'Live Coach server connection failed. Retrying automatically.',
+        );
       }
     });
 
@@ -561,6 +571,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   // Start live presentation session
   const startSession = (topic: string) => {
     setError(null);
+    setConnectionError(null);
     setFinalReport(null);
     setSessionId(null);
     sessionIdRef.current = null;
@@ -639,6 +650,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
         socketRef.current.disconnect();
         socketRef.current = null;
       }
+      setConnectionStatus('disconnected');
     }
   };
 
@@ -651,6 +663,13 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
     setMicError(null);
     setMicEnabled(true);
     setMicRetryKey((key) => key + 1);
+  };
+
+  const retryConnection = () => {
+    setConnectionError(null);
+    setConnectionStatus('connecting');
+    if (socketRef.current) socketRef.current.connect();
+    else connectSocket();
   };
 
   const stopMediaStreaming = () => {
@@ -1128,6 +1147,9 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   return {
     status,
     sessionId,
+    connectionStatus,
+    connectionError,
+    retryConnection,
     currentQuestion,
     realtimeFeedback,
     micActive,

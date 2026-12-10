@@ -84,21 +84,22 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
   };
 
   const cat = report?.category_scores || {
-    Structure: 0,
-    Clarity: 0,
-    Persuasion: 0,
-    Content_Quality: 0,
-    Call_to_Action: 0,
+    Structure: null,
+    Clarity: null,
+    Persuasion: null,
+    Content_Quality: null,
+    Call_to_Action: null,
   };
 
   const metrics = report?.session_metrics || {
-    avg_eye_contact: 0,
-    avg_posture: 0,
-    avg_wpm: 0,
-    total_fillers: 0,
+    avg_eye_contact: null,
+    avg_posture: null,
+    avg_head_movement: null,
+    avg_wpm: null,
+    total_fillers: null,
     interruptions_handled: 0,
-    avg_confidence: 0,
-    avg_vocal_pitch: 0,
+    avg_confidence: null,
+    avg_vocal_pitch: null,
   };
 
   const comparison = report?.comparison || {
@@ -115,10 +116,22 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
   const hasPitchMetrics = metrics.data_quality?.has_pitch_metrics === true;
   const hasQnaScores = metrics.data_quality?.has_qna_scores ?? metrics.interruptions_handled > 0;
   const hasOverallScore = !report?.insufficient_data;
+  const validPercentage = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
+      ? value
+      : null;
+  const formatPercentage = (value: unknown, available: boolean) => {
+    const score = available ? validPercentage(value) : null;
+    return score === null ? 'N/A' : `${Math.round(score)}%`;
+  };
   const categoryValue = (value: number | null | undefined, available: boolean) =>
-    hasOverallScore && available && value !== null && value !== undefined ? `${value}%` : 'N/A';
-  const categoryWidth = (value: number | null | undefined, available: boolean) =>
-    hasOverallScore && available && value !== null && value !== undefined ? `${value}%` : '0%';
+    formatPercentage(value, hasOverallScore && available);
+  const categoryWidth = (value: number | null | undefined, available: boolean) => {
+    const score = hasOverallScore && available ? validPercentage(value) : null;
+    return score === null ? '0%' : `${score}%`;
+  };
+  const overallScore = validPercentage(report?.overall_score);
+  const comparisonDifference = Number.isFinite(comparison.difference) ? Math.round(comparison.difference) : null;
 
   return (
     <div className="report-dashboard fadeIn">
@@ -129,7 +142,7 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
           <p className="topic-badge">Topic: {report?.topic || 'Live Practice'}</p>
         </div>
         <div className="score-badge-circle">
-          <div className="circle-score-val">{report?.insufficient_data ? 'N/A' : report?.overall_score ?? 0}</div>
+          <div className="circle-score-val">{report?.insufficient_data || overallScore === null ? 'N/A' : Math.round(overallScore)}</div>
           <span className="circle-score-label">{report?.insufficient_data ? 'NOT SCORED' : 'OVERALL'}</span>
         </div>
       </div>
@@ -140,9 +153,9 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
           <h3>Progress Analysis</h3>
         </div>
         <p className="comp-note">{comparison.note}</p>
-        {comparison.difference !== 0 && (
+        {comparisonDifference !== null && comparisonDifference !== 0 && (
           <div className={`comp-diff-badge ${comparison.improved ? 'positive' : 'negative'}`}>
-            {comparison.improved ? '+' : ''}{comparison.difference} points vs last session
+            {comparison.improved ? '+' : ''}{comparisonDifference} points vs last session
           </div>
         )}
       </div>
@@ -195,30 +208,30 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
           <div className="telemetry-stats">
             <div className="telemetry-item">
               <span className="tel-label">Camera-Facing Gaze (Approx.)</span>
-              <span className="tel-val">{hasGazeMetrics && metrics.avg_eye_contact != null ? `${metrics.avg_eye_contact}%` : 'N/A'}</span>
+              <span className="tel-val">{formatPercentage(metrics.avg_eye_contact, hasGazeMetrics)}</span>
             </div>
             <div className="telemetry-item">
               <span className="tel-label">Upper-Body Posture Estimate</span>
-              <span className="tel-val">{hasPostureMetrics && metrics.avg_posture != null ? `${metrics.avg_posture}%` : 'N/A'}</span>
+              <span className="tel-val">{formatPercentage(metrics.avg_posture, hasPostureMetrics)}</span>
             </div>
             <div className="telemetry-item">
               <span className="tel-label">Head Steadiness</span>
-              <span className="tel-val">{hasHeadMovementMetrics && metrics.avg_head_movement != null ? `${metrics.avg_head_movement}%` : 'N/A'}</span>
+              <span className="tel-val">{formatPercentage(metrics.avg_head_movement, hasHeadMovementMetrics)}</span>
             </div>
             <div className="telemetry-item">
               <span className="tel-label">Visual Tracking Proxy</span>
-              <span className="tel-val">{hasTrackingProxy && metrics.avg_confidence != null ? `${metrics.avg_confidence}%` : 'N/A'}</span>
+              <span className="tel-val">{formatPercentage(metrics.avg_confidence, hasTrackingProxy)}</span>
             </div>
             <div className="telemetry-item">
               <span className="tel-label">Vocal Pitch Dynamics</span>
               <span className="tel-val">
-                {hasPitchMetrics ? `${metrics.avg_vocal_pitch ?? 0}%` : 'N/A'}
+                {formatPercentage(metrics.avg_vocal_pitch, hasPitchMetrics)}
               </span>
             </div>
             <div className="telemetry-item">
               <span className="tel-label">Avg Speaking Pace</span>
               <span className="tel-val">
-                {hasAudioMetrics && metrics.avg_wpm != null ? `${metrics.avg_wpm} WPM` : 'N/A'}
+                {hasAudioMetrics && typeof metrics.avg_wpm === 'number' && Number.isFinite(metrics.avg_wpm) ? `${Math.round(metrics.avg_wpm)} WPM` : 'N/A'}
               </span>
             </div>
             <div className="telemetry-item">
@@ -253,7 +266,7 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
                   <span className="tel-label">Face-detected frame coverage</span>
                   <span className="tel-val">
                     {metrics.data_quality.video_frames_with_face ?? 0}/{metrics.data_quality.video_frames_received}
-                    {' '}({metrics.data_quality.valid_frame_coverage ?? 0}%)
+                    {' '}({formatPercentage(metrics.data_quality.valid_frame_coverage, true)})
                   </span>
                 </div>
                 <div className="telemetry-item">
@@ -265,7 +278,7 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
                 <div className="telemetry-item">
                   <span className="tel-label">Gaze / posture frame coverage</span>
                   <span className="tel-val">
-                    {metrics.data_quality.gaze_frame_coverage ?? 0}% / {metrics.data_quality.posture_frame_coverage ?? 0}%
+                    {formatPercentage(metrics.data_quality.gaze_frame_coverage, true)} / {formatPercentage(metrics.data_quality.posture_frame_coverage, true)}
                   </span>
                 </div>
               </>
@@ -288,7 +301,7 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
                 : key === 'Courteous'
                   ? hasAudioMetrics
                   : hasAudioMetrics;
-            const hasMetricForScore = hasOverallScore && hasCsMetric && typeof value === 'number';
+            const csScore = hasOverallScore && hasCsMetric ? validPercentage(value) : null;
             const isObj = typeof rawEval === 'object' && rawEval !== null;
             const status = isObj ? (rawEval as any).status : null;
             const evaluationText = isObj ? (rawEval as any).feedback : (rawEval || 'No evaluation description available for this metric.');
@@ -302,7 +315,7 @@ const ReportDashboard: React.FC<ReportDashboardProps> = ({ report, onReset, rese
                         {status}
                       </span>
                     )}
-                    <span className={hasMetricForScore ? `c-val-score ${getScoreColorClass(value)}` : 'c-val-score'}>{hasMetricForScore ? `${value}/100` : 'N/A'}</span>
+                    <span className={csScore !== null ? `c-val-score ${getScoreColorClass(csScore)}` : 'c-val-score'}>{csScore !== null ? `${Math.round(csScore)}/100` : 'N/A'}</span>
                   </div>
                 </div>
                 <p className="c-evaluation-text">{evaluationText}</p>
