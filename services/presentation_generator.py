@@ -238,7 +238,12 @@ def _get_topic_category(topic_text: str) -> str:
     return 'default'
 
 
-def fetch_or_create_slide_image(topic: str, slide_num: int, theme: Dict[str, Any]) -> str:
+def fetch_or_create_slide_image(
+    topic: str,
+    slide_num: int,
+    theme: Dict[str, Any],
+    used_image_urls: Optional[set] = None,
+) -> str:
     """
     Retrieves or generates a high-resolution professional image for the slide.
     1. Attempts to download from curated high-res photography CDN.
@@ -246,7 +251,12 @@ def fetch_or_create_slide_image(topic: str, slide_num: int, theme: Dict[str, Any
     """
     category = _get_topic_category(topic)
     photo_list = CURATED_TOPIC_PHOTOS.get(category, CURATED_TOPIC_PHOTOS['default'])
-    photo_url = photo_list[(slide_num - 1) % len(photo_list)]
+    used_image_urls = used_image_urls if used_image_urls is not None else set()
+    available_photos = [url for url in photo_list if url not in used_image_urls]
+    if not available_photos:
+        return ''
+    photo_url = available_photos[(slide_num - 1) % len(available_photos)]
+    used_image_urls.add(photo_url)
 
     url_hash = hashlib.md5(photo_url.encode('utf-8')).hexdigest()[:12]
     cached_path = os.path.join(IMAGE_CACHE_FOLDER, f"img_{category}_{url_hash}.jpg")
@@ -267,6 +277,9 @@ def fetch_or_create_slide_image(topic: str, slide_num: int, theme: Dict[str, Any
         logger.warning(f"[presentation_generator] Could not fetch photo from CDN: {e}. Generating local visual graphic.")
 
     # Fallback: Generate a branded, professional cover graphic with PIL
+    fallback_key = f'fallback:{category}'
+    if fallback_key in used_image_urls:
+        return ''
     fallback_path = os.path.join(IMAGE_CACHE_FOLDER, f"fallback_{category}_{slide_num}.png")
     try:
         W, H = 1080, 810
@@ -306,6 +319,7 @@ def fetch_or_create_slide_image(topic: str, slide_num: int, theme: Dict[str, Any
         draw.text((36, brand_top + 18), category.upper().replace('_', ' '), fill=(255, 255, 255, 220))
 
         img.save(fallback_path, quality=92)
+        used_image_urls.add(fallback_key)
         return fallback_path
     except Exception:
         return ""
@@ -315,14 +329,17 @@ def generate_slide_visual_chart(chart_info: Dict[str, Any], theme: Dict[str, Any
     """
     Programmatically generate a theme-matched visual chart using matplotlib and save as PNG.
     """
+    labels = chart_info.get('labels')
+    values = chart_info.get('values')
+    title = str(chart_info.get('title') or '').strip()
+    if not title or not isinstance(labels, list) or not labels or not isinstance(values, list) or len(labels) != len(values):
+        raise ValueError('Chart data must include a title and matching labels and values.')
+
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 
     chart_type = chart_info.get('chart_type', 'bar').lower()
-    title = chart_info.get('title', 'Empirical Metrics & Performance')
-    labels = chart_info.get('labels', ['Baseline', 'Optimized', 'Target', 'Peak'])
-    values = chart_info.get('values', [42, 68, 85, 94])
 
     def _to_hex(rgb):
         return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
@@ -395,6 +412,14 @@ def generate_circular_dials_graphic(dials_data: List[Dict[str, Any]], theme: Dic
     Renders 3 or 4 circular percentage progress gauges side-by-side using Matplotlib.
     Matches Image 2 & 3 infographics (e.g. 35%, 75%, 45%, 55%).
     """
+    if not isinstance(dials_data, list) or not 2 <= len(dials_data) <= 4 or any(
+        not isinstance(dial, dict)
+        or not str(dial.get('label') or '').strip()
+        or dial.get('percent', dial.get('number')) is None
+        for dial in dials_data
+    ):
+        raise ValueError('Dial visuals require two to four labeled values.')
+
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -406,7 +431,7 @@ def generate_circular_dials_graphic(dials_data: List[Dict[str, Any]], theme: Dic
     text_hex = _to_hex(theme['text_color'])
     palette = theme.get('chart_palette', ['#0096c7', '#0284c7', '#38bdf8', '#818cf8'])
 
-    n = min(4, max(2, len(dials_data)))
+    n = len(dials_data)
     fig, axes = plt.subplots(1, n, figsize=(2.8 * n, 2.8), dpi=160)
     fig.patch.set_facecolor(bg_hex)
     if n == 1:
@@ -416,13 +441,13 @@ def generate_circular_dials_graphic(dials_data: List[Dict[str, Any]], theme: Dic
         ax = axes[idx]
         ax.set_facecolor(bg_hex)
         d = dials_data[idx]
-        raw_pct = str(d.get('percent', d.get('number', '75'))).replace('%', '').strip()
+        raw_pct = str(d.get('percent', d.get('number'))).replace('%', '').strip()
         try:
             pct = float(raw_pct)
-        except ValueError:
-            pct = 75.0
+        except ValueError as exc:
+            raise ValueError('Dial values must be numeric percentages.') from exc
         pct = max(0.0, min(100.0, pct))
-        label = d.get('label', f'Metric {idx+1}')
+        label = d['label']
         color = palette[idx % len(palette)]
 
         # Background track
@@ -554,6 +579,19 @@ def classify_slide_intent(title: str, bullets: List[str], cards: List[Any], requ
     return 'visual_split'
 
 
+def _topic_anchor_terms(topic: str) -> set:
+    ignored = {
+        'a', 'an', 'and', 'are', 'as', 'at', 'by', 'for', 'from', 'how', 'in',
+        'into', 'is', 'of', 'on', 'or', 'the', 'to', 'using', 'what', 'when',
+        'where', 'which', 'why', 'with', 'impact', 'overview', 'role', 'future',
+        'introduction', 'guide', 'analysis',
+    }
+    return {
+        word for word in re.findall(r'[a-z0-9]+', topic.lower())
+        if word not in ignored and len(word) > 1
+    }
+
+
 def _validate_generated_outline(data: Dict[str, Any], topic: str, slide_count: int,
                                tone: str, audience: str, presentation_type: str) -> Dict[str, Any]:
     slides = data.get('slides')
@@ -566,6 +604,8 @@ def _validate_generated_outline(data: Dict[str, Any], topic: str, slide_count: i
     }
     title_keys = set()
     content_keys = set()
+    topic_terms = _topic_anchor_terms(topic)
+    content_token_sets = []
     for index, slide in enumerate(slides):
         if not isinstance(slide, dict):
             raise PresentationGenerationError('InvalidOutline', 'Gemini returned an invalid slide. Please retry.', 502)
@@ -573,6 +613,14 @@ def _validate_generated_outline(data: Dict[str, Any], topic: str, slide_count: i
         slide['title'] = str(slide.get('title') or '').strip()
         if not slide['title']:
             raise PresentationGenerationError('InvalidOutline', f'Slide {index + 1} has no title.', 502)
+        bullets = slide.get('bullets') or []
+        cards = slide.get('cards') or []
+        if not isinstance(bullets, list) or not isinstance(cards, list) or any(
+            not isinstance(card, dict) for card in cards
+        ):
+            raise PresentationGenerationError('InvalidOutline', f'Slide {index + 1} has malformed content.', 502)
+        slide['bullets'] = bullets
+        slide['cards'] = cards
         title_key = re.sub(r'\W+', ' ', slide['title'].lower()).strip()
         if title_key in title_keys:
             raise PresentationGenerationError('RepetitiveOutline', 'Gemini returned repeated slide titles. Please retry.', 502)
@@ -611,6 +659,30 @@ def _validate_generated_outline(data: Dict[str, Any], topic: str, slide_count: i
                                 or not str(card.get('description', '')).strip() for card in cards):
                 raise PresentationGenerationError('InvalidOutline', f'Slide {index + 1} has incomplete card content.', 502)
 
+        slide_body = ' '.join([
+            ' '.join(str(value) for value in (slide.get('bullets') or [])),
+            ' '.join(
+                f"{card.get('title', '')} {card.get('description', '')}"
+                for card in slide.get('cards', []) if isinstance(card, dict)
+            ),
+            ' '.join(
+                str(value)
+                for values in (slide.get('swot_data') or {}).values()
+                if isinstance(values, list)
+                for value in values
+            ),
+        ]).lower()
+        relevance_text = slide_body
+        if index == 0:
+            relevance_text = f"{slide['title']} {slide.get('subtitle') or ''} {slide_body}"
+        slide_terms = set(re.findall(r'[a-z0-9]+', relevance_text))
+        if topic_terms and not topic_terms.intersection(slide_terms):
+            raise PresentationGenerationError(
+                'OffTopicSlide',
+                f'Slide {index + 1} does not contain content tied to the selected topic. Please retry.',
+                502,
+            )
+
         slide.setdefault('speaker_notes', '')
         slide.setdefault('key_takeaway', '')
         for key in ('chart_data', 'stat_metrics', 'dials', 'references', 'sources', 'contact_info'):
@@ -624,9 +696,16 @@ def _validate_generated_outline(data: Dict[str, Any], topic: str, slide_count: i
                 entries.extend(values)
         for entry in entries:
             normalized = re.sub(r'\W+', ' ', str(entry).lower()).strip()
-            if not normalized or '...' in str(entry) or normalized in content_keys:
+            tokens = set(normalized.split())
+            repeated_content = any(
+                len(tokens) >= 5 and len(previous) >= 5
+                and len(tokens & previous) / len(tokens | previous) >= 0.9
+                for previous in content_token_sets
+            )
+            if not normalized or '...' in str(entry) or normalized in content_keys or repeated_content:
                 raise PresentationGenerationError('RepetitiveOutline', 'Gemini returned placeholder or repeated slide content. Please retry.', 502)
             content_keys.add(normalized)
+            content_token_sets.append(tokens)
 
     slides[0]['type'] = slides[0]['suggested_layout'] = 'title'
     slides[-1]['type'] = slides[-1]['suggested_layout'] = 'conclusion'
@@ -697,6 +776,8 @@ recommend; avoid generic slogans and repeated points. Choose layouts that fit th
 Allowed layouts: horizontal_pills, swot, process_chevrons, editorial_split, timeline,
 comparison_grid, visual_split, key_visual. Match each layout's fields in the JSON skeleton.
 
+Every slide, including the title and conclusion, must explicitly mention or clearly use
+the selected topic's key terms. Keep the conclusion takeaways and next step specific to it.
 Do not invent statistics, percentages, dates, organizations, people, studies, citations,
 references, quotations or evidence. Include numeric facts or named sources only if present
 in the topic or source material. Label an unsourced scenario as illustrative, not a real case.
@@ -765,14 +846,31 @@ def build_pptx_from_outline(
     show_slide_numbers = overrides.get('show_slide_numbers', True)
     confidentiality_tag = overrides.get('confidentiality_tag', 'Presenova Executive Presentation')
 
+    raw_slides = outline_data.get('slides') if isinstance(outline_data, dict) else None
+    if not isinstance(raw_slides, list) or len(raw_slides) < 3:
+        raise PresentationGenerationError(
+            'InvalidOutline', 'A presentation outline with at least three slides is required.', 400
+        )
+    topic = str(outline_data.get('topic') or '').strip()
+    if not topic:
+        raise PresentationGenerationError('InvalidOutline', 'The presentation topic is missing.', 400)
+    outline_data = _validate_generated_outline(
+        outline_data,
+        topic,
+        len(raw_slides),
+        str(outline_data.get('tone') or 'Professional'),
+        str(outline_data.get('target_audience') or 'General Audience'),
+        str(outline_data.get('presentation_type') or 'Auto-detect'),
+    )
+
     prs = Presentation()
     prs.slide_width = Inches(13.333)  # 16:9 Widescreen ratio
     prs.slide_height = Inches(7.5)
     blank_layout = prs.slide_layouts[6]
 
-    topic = outline_data.get('topic', 'Presentation')
     slides = outline_data.get('slides', [])
     total_slides = len(slides)
+    used_image_urls = set()
 
     for slide_index, slide_info in enumerate(slides):
         if progress_callback:
@@ -800,7 +898,7 @@ def build_pptx_from_outline(
         if slide_num != 1 and slide_type not in ('title', 'conclusion'):
             # Never let an empty/manual layout silently render fabricated charts,
             # metrics, personas or fallback bullet copy.
-            if slide_type in ('chart', 'stat_callout', 'circular_dials', 'swot', 'team_personas'):
+            if slide_type in ('chart', 'stat_callout', 'circular_dials', 'team_personas'):
                 grounded = [str(item).strip() for item in (slide_info.get('bullets') or []) if str(item).strip()]
                 if not grounded:
                     for card in slide_info.get('cards') or []:
@@ -870,7 +968,7 @@ def build_pptx_from_outline(
             tf.word_wrap = True
 
             p = tf.paragraphs[0]
-            p.text = slide_info.get('title', outline_data.get('presentation_title', 'Presentation Title'))
+            p.text = slide_info['title']
             p.font.size = Pt(36)
             p.font.bold = True
             p.font.color.rgb = theme['title_color']
@@ -894,13 +992,13 @@ def build_pptx_from_outline(
             aud_box = slide.shapes.add_textbox(Inches(1.3), Inches(4.9), Inches(5.4), Inches(0.5))
             aud_tf = aud_box.text_frame
             aud_p = aud_tf.paragraphs[0]
-            aud_p.text = f"Audience: {outline_data.get('target_audience', 'Executive Board')}   •   Tone: {outline_data.get('tone', 'Professional')}"
+            aud_p.text = f"Audience: {outline_data.get('target_audience', 'General Audience')}   •   Tone: {outline_data.get('tone', 'Professional')}"
             aud_p.font.size = Pt(12)
             aud_p.font.bold = True
             aud_p.font.color.rgb = theme['accent_color']
 
             # Right Card: High-Resolution Topic Photography
-            img_path = fetch_or_create_slide_image(topic, slide_num=1, theme=theme)
+            img_path = fetch_or_create_slide_image(topic, slide_num=1, theme=theme, used_image_urls=used_image_urls)
             if img_path and os.path.exists(img_path):
                 try:
                     slide.shapes.add_picture(img_path, Inches(7.9), Inches(0.8), Inches(4.6), Inches(5.9))
@@ -914,7 +1012,7 @@ def build_pptx_from_outline(
             tf_head.word_wrap = True
 
             p_title = tf_head.paragraphs[0]
-            p_title.text = slide_info.get('title', f"Slide {slide_num}")
+            p_title.text = slide_info['title']
             p_title.font.size = Pt(26)
             p_title.font.bold = True
             p_title.font.color.rgb = theme['title_color']
@@ -941,37 +1039,25 @@ def build_pptx_from_outline(
                         "letter": "S",
                         "title": "STRENGTHS",
                         "color": theme.get('primary_accent', theme['title_color']),
-                        "items": swot_data.get('strengths', [
-                            "Proprietary domain architecture & low-latency execution.",
-                            "High operational accuracy with verifiable telemetry."
-                        ])
+                        "items": swot_data.get('strengths', [])
                     },
                     {
                         "letter": "W",
                         "title": "WEAKNESSES",
                         "color": RGBColor(71, 85, 105),  # Slate 600
-                        "items": swot_data.get('weaknesses', [
-                            "Integration friction across legacy heterogeneous systems.",
-                            "Steep initial learning curve for specialized workflows."
-                        ])
+                        "items": swot_data.get('weaknesses', [])
                     },
                     {
                         "letter": "O",
                         "title": "OPPORTUNITIES",
                         "color": theme['accent_color'],
-                        "items": swot_data.get('opportunities', [
-                            "Accelerating market expansion into enterprise accounts.",
-                            "Automating continuous optimization loops via self-service."
-                        ])
+                        "items": swot_data.get('opportunities', [])
                     },
                     {
                         "letter": "T",
                         "title": "THREATS",
                         "color": RGBColor(185, 28, 28) if '#fff' in str(theme['bg_color']) else RGBColor(225, 29, 72),  # Rose/Red
-                        "items": swot_data.get('threats', [
-                            "Fast-following competitors adopting commoditized models.",
-                            "Shifting regulatory compliance and data locality mandates."
-                        ])
+                        "items": swot_data.get('threats', [])
                     }
                 ]
 
@@ -1019,7 +1105,7 @@ def build_pptx_from_outline(
                     s_tf = s_box.text_frame
                     s_tf.word_wrap = True
 
-                    items_to_show = sc['items'] if sc['items'] else bullets[:2]
+                    items_to_show = sc['items']
                     for bi, it in enumerate(items_to_show[:3]):
                         p_it = s_tf.add_paragraph() if bi > 0 else s_tf.paragraphs[0]
                         p_it.text = f"• {it}"
@@ -1030,11 +1116,7 @@ def build_pptx_from_outline(
 
             # ── LAYOUT 2: HORIZONTAL PILL CARDS (OVERVIEW & OBJECTIVES A, B, C)
             elif slide_type == 'horizontal_pills':
-                pill_items = cards if cards else [
-                    { "title": "Objective A: Standardize Infrastructure & Protocol", "description": "Normalize multi-source data ingestion, enforce strict quality benchmarks, and ensure full audit compliance." },
-                    { "title": "Objective B: Accelerate Operational Pipeline Velocity", "description": "Eliminate systemic handoff latency, automate verification routines, and scale processing throughput by 3.5x." },
-                    { "title": "Objective C: Institutionalize Enterprise Governance", "description": "Deliver continuous executive scorecards, role-based telemetry access, and reliable longitudinal reporting." }
-                ]
+                pill_items = cards
                 item_count = min(3, len(pill_items))
                 card_h = Inches(1.35)
                 card_gap = Inches(0.32)
@@ -1097,11 +1179,11 @@ def build_pptx_from_outline(
 
             # ── LAYOUT 3: CIRCULAR PERCENTAGE PROGRESS DIALS ─────────────────
             elif slide_type == 'circular_dials':
-                dials_list = slide_info.get('dials', [
-                    { "percent": 88, "label": "Retention Rate" },
-                    { "percent": 65, "label": "Market Coverage" },
-                    { "percent": 94, "label": "Model Precision" }
-                ])
+                dials_list = slide_info.get('dials') or []
+                if not dials_list:
+                    raise PresentationGenerationError(
+                        'IncompleteSlideContent', f"Slide {slide_num} has no supplied dial values.", 400
+                    )
 
                 # Left side: Generate & Embed circular dials graphic
                 try:
@@ -1134,11 +1216,7 @@ def build_pptx_from_outline(
                 p_dhead.font.bold = True
                 p_dhead.font.color.rgb = theme['accent_color']
 
-                d_bullets = bullets if bullets else [
-                    "Operational metrics indicate strong traction against targets.",
-                    "Retention remains positioned well within the top decile.",
-                    "Validation safeguards effectively prevent false positive triggers."
-                ]
+                d_bullets = bullets
                 for b_text in d_bullets[:4]:
                     pb = d_tf.add_paragraph()
                     pb.text = f"• {b_text}"
@@ -1148,12 +1226,7 @@ def build_pptx_from_outline(
 
             # ── LAYOUT 4: PROCESS CHEVRONS (STEP 1 -> STEP 2 -> STEP 3 -> STEP 4)
             elif slide_type == 'process_chevrons':
-                step_items = cards if cards else [
-                    { "title": "Ingestion & Audit", "description": "Baseline benchmarks, telemetry setup, and schema validation." },
-                    { "title": "Core Pipeline Execution", "description": "High-throughput transformations, AI model inference, and edge testing." },
-                    { "title": "Automated Quality Gates", "description": "Verification scorecards, regression checks, and failovers." },
-                    { "title": "Scale & Governance", "description": "Cross-platform rollout, executive dashboards, and telemetry." }
-                ]
+                step_items = cards
                 item_count = min(4, len(step_items))
                 col_w = Inches(2.72) if item_count == 4 else Inches(3.6)
                 col_gap = Inches(0.28) if item_count == 4 else Inches(0.4)
@@ -1205,11 +1278,7 @@ def build_pptx_from_outline(
 
             # ── LAYOUT 5: TEAM & PERSONA CARDS (CIRCULAR AVATARS) ────────────
             elif slide_type == 'team_personas':
-                team_items = cards if cards else [
-                    { "title": "Dr. Sarah Jenkins", "role": "Chief Technology Officer", "description": "15+ years leading distributed systems architecture, AI platforms, and compliance infrastructure." },
-                    { "title": "Marcus Vance", "role": "Head of Product Strategy", "description": "Former McKinsey director specializing in go-to-market scaling, operating rhythm, and team growth." },
-                    { "title": "Elena Rostova", "role": "Lead Systems Architect", "description": "Expert in deterministic low-latency pipelines, fault tolerance, and empirical telemetry." }
-                ]
+                team_items = cards
                 item_count = min(3, len(team_items))
                 col_w = Inches(3.6)
                 col_gap = Inches(0.4)
@@ -1245,8 +1314,8 @@ def build_pptx_from_outline(
                             pass
                     av_p = av_tf.paragraphs[0]
                     # Initials
-                    words = t_data.get('title', 'Team Member').split()
-                    initials = "".join([w[0] for w in words[:2]]) if words else "TM"
+                    words = t_data['title'].split()
+                    initials = "".join([w[0] for w in words[:2]])
                     av_p.text = initials
                     av_p.font.size = Pt(24)
                     av_p.font.bold = True
@@ -1259,14 +1328,14 @@ def build_pptx_from_outline(
                     info_tf.word_wrap = True
 
                     p_name = info_tf.paragraphs[0]
-                    p_name.text = t_data.get('title', 'Team Lead')
+                    p_name.text = t_data['title']
                     p_name.font.size = Pt(17)
                     p_name.font.bold = True
                     p_name.font.color.rgb = theme['title_color']
                     p_name.alignment = PP_ALIGN.CENTER
 
                     p_role = info_tf.add_paragraph()
-                    p_role.text = t_data.get('role', 'Strategic Lead')
+                    p_role.text = t_data.get('role', '')
                     p_role.font.size = Pt(12)
                     p_role.font.bold = True
                     p_role.font.color.rgb = theme['accent_color']
@@ -1282,7 +1351,7 @@ def build_pptx_from_outline(
             # ── LAYOUT 6: EDITORIAL MAGAZINE SPLIT ("SURA" STYLE) ────────────
             elif slide_type == 'editorial_split':
                 # Left side: High-Resolution Curated Topic Photography
-                img_path = fetch_or_create_slide_image(topic, slide_num=slide_num, theme=theme)
+                img_path = fetch_or_create_slide_image(topic, slide_num=slide_num, theme=theme, used_image_urls=used_image_urls)
                 if img_path and os.path.exists(img_path):
                     try:
                         slide.shapes.add_picture(img_path, Inches(0.8), Inches(1.7), Inches(5.6), Inches(4.8))
@@ -1316,11 +1385,7 @@ def build_pptx_from_outline(
                 p_ehead.font.bold = True
                 p_ehead.font.color.rgb = theme['subtext_color']
 
-                e_bullets = bullets if bullets else [
-                    "Ground execution in verifiable empirical benchmarks.",
-                    "Streamline operational protocols to eliminate handoff friction.",
-                    "Institutionalize automated quality verification gates at scale."
-                ]
+                e_bullets = bullets
                 for bi, b_text in enumerate(e_bullets[:4]):
                     pb = e_tf.add_paragraph()
                     pb.text = f"{b_text}"
@@ -1330,12 +1395,11 @@ def build_pptx_from_outline(
 
             # ── LAYOUT 7: VISUAL DATA CHART SLIDE ────────────────────────────
             elif slide_type == 'chart' or 'chart_data' in slide_info:
-                chart_data = slide_info.get('chart_data', {
-                    'chart_type': 'bar',
-                    'title': f'{topic} Empirical Metrics',
-                    'labels': ['Efficiency', 'Accuracy', 'Throughput', 'Uptime'],
-                    'values': [74, 91, 88, 99]
-                })
+                chart_data = slide_info.get('chart_data')
+                if not chart_data:
+                    raise PresentationGenerationError(
+                        'IncompleteSlideContent', f"Slide {slide_num} has no supplied chart data.", 400
+                    )
 
                 # Left side: Key bullet points & strategic focus
                 left_card = slide.shapes.add_shape(
@@ -1355,11 +1419,7 @@ def build_pptx_from_outline(
                 p_fhead.font.bold = True
                 p_fhead.font.color.rgb = theme['accent_color']
 
-                chart_bullets = bullets if bullets else [
-                    "Empirical validation confirms clear performance divergence.",
-                    "Primary benchmarks demonstrate steady trajectory toward targets.",
-                    "Measurable gains observed in automated processing efficiency."
-                ]
+                chart_bullets = bullets
                 for b_text in chart_bullets[:4]:
                     pb = l_tf.add_paragraph()
                     pb.text = f"• {b_text}"
@@ -1404,11 +1464,7 @@ def build_pptx_from_outline(
                 p_strat.font.bold = True
                 p_strat.font.color.rgb = theme['accent_color']
 
-                v_bullets = bullets if bullets else [
-                    "Ground execution in verifiable empirical benchmarks.",
-                    "Streamline operational protocols to eliminate handoff latency.",
-                    "Institute automated quality verification gates at scale."
-                ]
+                v_bullets = bullets
                 for i, b_text in enumerate(v_bullets[:4]):
                     pb = c_tf.add_paragraph()
                     pb.text = f"0{i+1}.  {b_text}"
@@ -1416,7 +1472,7 @@ def build_pptx_from_outline(
                     pb.font.color.rgb = theme['text_color']
                     pb.space_before = Pt(14)
 
-                img_path = fetch_or_create_slide_image(topic, slide_num=slide_num, theme=theme)
+                img_path = fetch_or_create_slide_image(topic, slide_num=slide_num, theme=theme, used_image_urls=used_image_urls)
                 if img_path and os.path.exists(img_path):
                     try:
                         slide.shapes.add_picture(img_path, Inches(7.9), Inches(1.7), Inches(4.6), Inches(4.8))
@@ -1425,11 +1481,11 @@ def build_pptx_from_outline(
 
             # ── LAYOUT 9: STAT CALLOUT SPOTLIGHT (BIG NUMBERS) ───────────────
             elif slide_type == 'stat_callout' or (stat_metrics and len(stat_metrics) > 0):
-                metrics = stat_metrics if stat_metrics else [
-                    { "number": "94.8%", "badge": "▲ Precision", "label": "Model Validation Reliability" },
-                    { "number": "3.8x", "badge": "⚡ Throughput", "label": "Processing Acceleration Factor" },
-                    { "number": "100%", "badge": "🔒 Private", "label": "Local-First Architecture Compliance" }
-                ]
+                metrics = stat_metrics
+                if not metrics:
+                    raise PresentationGenerationError(
+                        'IncompleteSlideContent', f"Slide {slide_num} has no supplied metrics.", 400
+                    )
                 card_count = min(3, len(metrics))
                 card_width = Inches(3.6)
                 card_gap = Inches(0.4)
@@ -1485,11 +1541,7 @@ def build_pptx_from_outline(
 
             # ── LAYOUT 10: TIMELINE PROCESS ──────────────────────────────────
             elif slide_type == 'timeline':
-                items = cards if cards else [
-                    { "title": "Phase 1: Ingestion & Baseline", "description": "Data normalization, baseline telemetry capture, and environment verification." },
-                    { "title": "Phase 2: Core Execution", "description": "High-throughput processing, real-time transformations, and automated validation." },
-                    { "title": "Phase 3: Rollout & Scaling", "description": "Automated reporting delivery, user onboarding, and longitudinal telemetry." }
-                ]
+                items = cards
                 item_count = min(3, len(items))
                 card_width = Inches(3.6)
                 card_gap = Inches(0.4)
@@ -1557,11 +1609,7 @@ def build_pptx_from_outline(
 
             # ── LAYOUT 11: MULTI-COLUMN COMPARISON GRID ──────────────────────
             else:
-                c_items = cards if cards else [
-                    { "title": "01. Architecture Foundation", "description": "Core protocols and data pipelines designed for robust throughput and minimal overhead." },
-                    { "title": "02. Verification Pipeline", "description": "Continuous validation checks enforcing strict 7 Cs consistency and high accuracy." },
-                    { "title": "03. Deployment & Telemetry", "description": "Real-time delivery with live feedback loops, analytics dashboards, and cross-platform clients." }
-                ]
+                c_items = cards
                 card_count = min(3, len(c_items))
                 card_width = Inches(3.6) if card_count == 3 else Inches(5.6)
                 card_gap = Inches(0.4) if card_count == 3 else Inches(0.6)
@@ -1663,21 +1711,22 @@ def build_pptx_from_outline(
             ttf = title_box.text_frame
             ttf.word_wrap = True
             tp = ttf.paragraphs[0]
-            tp.text = slide_info.get('title', 'Key Takeaways & Next Steps')
+            tp.text = slide_info['title']
             tp.font.size = Pt(48)
             tp.font.bold = True
             tp.font.color.rgb = RGBColor(255, 255, 255)
             tp.alignment = PP_ALIGN.CENTER
 
             # Subtitle
-            sub_text = slide_info.get('subtitle', 'Thank you for your attention.')
-            sub_box = slide.shapes.add_textbox(Inches(1.0), Inches(2.9), Inches(11.333), Inches(0.6))
-            stf = sub_box.text_frame
-            sp = stf.paragraphs[0]
-            sp.text = sub_text
-            sp.font.size = Pt(18)
-            sp.font.color.rgb = RGBColor(220, 240, 255)
-            sp.alignment = PP_ALIGN.CENTER
+            sub_text = slide_info.get('subtitle') or slide_info.get('key_takeaway', '')
+            if sub_text:
+                sub_box = slide.shapes.add_textbox(Inches(1.0), Inches(2.9), Inches(11.333), Inches(0.6))
+                stf = sub_box.text_frame
+                sp = stf.paragraphs[0]
+                sp.text = sub_text
+                sp.font.size = Pt(18)
+                sp.font.color.rgb = RGBColor(220, 240, 255)
+                sp.alignment = PP_ALIGN.CENTER
 
             # Key takeaways bullets
             conc_bullets = slide_info.get('bullets', [])
@@ -1704,7 +1753,7 @@ def build_pptx_from_outline(
 
         # ── LAYOUT 13: KEY VISUAL (Full-Bleed Section Divider) ───────────────
         elif slide_type == 'key_visual':
-            img_path = fetch_or_create_slide_image(topic, slide_num=slide_num, theme=theme)
+            img_path = fetch_or_create_slide_image(topic, slide_num=slide_num, theme=theme, used_image_urls=used_image_urls)
             if img_path and os.path.exists(img_path):
                 try:
                     slide.shapes.add_picture(img_path, 0, 0, prs.slide_width, prs.slide_height)
@@ -1733,7 +1782,7 @@ def build_pptx_from_outline(
             kv_tf = kv_box.text_frame
             kv_tf.word_wrap = True
             kv_p = kv_tf.paragraphs[0]
-            kv_p.text = slide_info.get('title', 'Section')
+            kv_p.text = slide_info['title']
             kv_p.font.size = Pt(52)
             kv_p.font.bold = True
             kv_p.font.color.rgb = RGBColor(255, 255, 255)

@@ -15,6 +15,8 @@ import tempfile
 import re
 from flask import Blueprint, request, jsonify, send_from_directory
 from flask_jwt_extended import jwt_required
+from pptx import Presentation as PptxPresentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 from services.rate_limiter import rate_limit
 from services.presentation_generator import (
     generate_presentation_outline,
@@ -96,6 +98,16 @@ def _save_generation_history(outline_data: dict, filename: str, theme: str) -> N
         )
     except Exception as exc:
         logger.warning('[presentation_generator_bp] Could not save generation history: %s', exc)
+
+
+def _count_embedded_visuals(filepath: str) -> int:
+    presentation = PptxPresentation(filepath)
+    return sum(
+        1
+        for slide in presentation.slides
+        for shape in slide.shapes
+        if shape.shape_type == MSO_SHAPE_TYPE.PICTURE
+    )
 
 
 @presentation_generator_bp.route('/progress/<job_id>', methods=['GET'])
@@ -290,15 +302,21 @@ def generate_from_outline_endpoint():
             progress_callback=_progress_callback(progress_id, 5, 95),
         )
         filename = os.path.basename(filepath)
+        visuals_generated = _count_embedded_visuals(filepath)
         _save_generation_history(outline_data, filename, theme)
         _set_progress(progress_id, 100, 'Presentation ready to download')
 
         return jsonify({
             'success': True,
-            'message': 'Presentation built successfully with smart visual layouts!',
+            'message': (
+                f'Presentation built with {visuals_generated} embedded visual(s).'
+                if visuals_generated
+                else 'Presentation built with structured layouts and no embedded image visuals.'
+            ),
             'output_filename': filename,
             'download_url': f'/api/presentation-generator/download/{filename}',
             'slides_generated': len(outline_data.get('slides', [])),
+            'visuals_generated': visuals_generated,
             'theme': theme
         }), 200
 
@@ -346,15 +364,21 @@ def generate_presentation():
             progress_callback=_progress_callback(progress_id, 45, 95),
         )
         filename = os.path.basename(filepath)
+        visuals_generated = _count_embedded_visuals(filepath)
         _save_generation_history(outline_data, filename, theme)
         _set_progress(progress_id, 100, 'Presentation ready to download')
 
         return jsonify({
             'success': True,
-            'message': 'Presentation generated successfully!',
+            'message': (
+                f'Presentation generated with {visuals_generated} embedded visual(s).'
+                if visuals_generated
+                else 'Presentation generated with structured layouts and no embedded image visuals.'
+            ),
             'output_filename': filename,
             'download_url': f'/api/presentation-generator/download/{filename}',
             'slides_generated': len(outline_data.get('slides', [])),
+            'visuals_generated': visuals_generated,
             'outline': outline_data,
             'theme': theme
         }), 200

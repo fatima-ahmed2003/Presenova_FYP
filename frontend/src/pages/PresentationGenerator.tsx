@@ -820,7 +820,7 @@ const PresentationGenerator: React.FC = () => {
             <div>
               <h2 className="pg-success-title">Presentation Generated Successfully!</h2>
               <p className="pg-success-sub">
-                Constructed <strong>{result.slides_generated} slides</strong> in <strong>{THEMES.find(t => t.id === theme)?.name}</strong> theme with embedded visual charts and structured cards.
+                Constructed <strong>{result.slides_generated} slides</strong> in <strong>{THEMES.find(t => t.id === theme)?.name}</strong> theme. {result.message}
               </p>
             </div>
           </div>

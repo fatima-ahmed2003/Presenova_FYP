@@ -1488,3 +1488,66 @@
     gap: 0.35rem;
   }
 }
+
+:root.light-theme .pg-page {
+  color: #0f172a;
+}
+
+:root.light-theme .pg-page .pg-hero-title {
+  color: #0f172a !important;
+  background: none;
+  -webkit-text-fill-color: #0f172a !important;
+}
+
+:root.light-theme .pg-page :is(.pg-hero-subtitle, .pg-progress-label, .pg-label, .pg-card-sub, .pg-dropzone-sub, .pg-slide-preview-title, .pg-slide-preview-takeaway, .pg-outline-item-title, .pg-theme-name, .pg-theme-desc, .pg-success-title, .pg-success-sub, .pg-preview-title, .pg-moat-title, .pg-moat-sub, .pg-moat-card-title, .pg-moat-card-desc, .pg-layout-tag, .pg-inspector-badge, .pg-step-txt) {
+  color: #334155 !important;
+}
+
+:root.light-theme .pg-page .pg-hero-badge {
+  color: #075985 !important;
+}
+
+:root.light-theme .pg-page :is(.pg-step-card, .pg-outline-list, .pg-slide-inspector, .pg-outline-item, .pg-file-dropzone, .pg-theme-box, .pg-overrides-section, .pg-rehearsal-moat-box, .pg-moat-card, .pg-slide-preview-card) {
+  background-color: #ffffff !important;
+  border-color: #cbd5e1 !important;
+}
+
+:root.light-theme .pg-page .pg-step-item:not(.current) {
+  color: #334155 !important;
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme .pg-page .pg-step-item.current {
+  color: #075985 !important;
+  background: #e0f2fe;
+  border-color: #0284c7;
+  box-shadow: none;
+}
+
+:root.light-theme .pg-page .pg-step-num {
+  color: #334155 !important;
+  background: #cbd5e1;
+}
+
+:root.light-theme .pg-page .pg-step-item.current .pg-step-num {
+  color: #0f172a !important;
+  background: #7dd3fc;
+}
+
+:root.light-theme .pg-page :is(.pg-tab-btn, .pg-btn-secondary, .pg-btn-sm, .pg-count-btn) {
+  color: #1e293b !important;
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+}
+
+:root.light-theme .pg-page .pg-count-btn.active,
+:root.light-theme .pg-page .pg-tab-btn.active {
+  color: #ffffff !important;
+  background: #6d28d9;
+  border-color: #6d28d9;
+}
+
+:root.light-theme .pg-page :is(.pg-btn-primary, .pg-btn-download) {
+  color: #ffffff !important;
+}

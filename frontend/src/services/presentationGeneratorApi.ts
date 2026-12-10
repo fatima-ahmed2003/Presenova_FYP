@@ -84,6 +84,7 @@ export interface PresentationGenResponse {
   output_filename: string;
   download_url: string;
   slides_generated: number;
+  visuals_generated?: number;
   theme: string;
   outline?: PresentationOutline;
 }
