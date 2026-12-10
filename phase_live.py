@@ -3,6 +3,9 @@ Phase Live: Live Presentation Coach & Live Analyzer
 Role: Handles real-time video/audio WebSocket streams and compiles the final scorecard with historical comparisons.
 """
 
+import atexit
+import queue
+import subprocess
 import sys
 if hasattr(sys.stdout, 'reconfigure'):
     try:
@@ -63,6 +66,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FACE_TASK_PATH = os.path.join(BASE_DIR, "cascades", "face_landmarker.task")
 POSE_TASK_PATH = os.path.join(BASE_DIR, "cascades", "pose_landmarker_lite.task")
 YUNET_MODEL_PATH = os.path.join(BASE_DIR, "cascades", "face_detection_yunet.onnx")
+_INFERENCE_WORKER_ENV = "PRESENOVA_LIVE_INFERENCE_WORKER"
+_IS_INFERENCE_WORKER = os.environ.get(_INFERENCE_WORKER_ENV) == "1"
 
 try:
     import mediapipe as mp  # type: ignore
@@ -150,33 +155,66 @@ def create_pose_detector():
     return mp_vision.PoseLandmarker.create_from_options(options)
 
 
-try:
-    _face_landmarker = create_face_mesh_detector()
-    if _face_landmarker is None:
-        logger.warning("[LIVE WARN] FaceLandmarker unavailable; expected cascades/face_landmarker.task")
-    else:
-        logger.info("[LIVE OK] MediaPipe FaceLandmarker initialized (model_ready=%s)", os.path.isfile(FACE_TASK_PATH))
-    _pose_landmarker = create_pose_detector()
-    if _pose_landmarker is None:
-        logger.warning("[LIVE WARN] PoseLandmarker Lite unavailable; expected cascades/pose_landmarker_lite.task")
-    else:
-        logger.info("[LIVE OK] MediaPipe PoseLandmarker initialized (model_ready=%s)", os.path.isfile(POSE_TASK_PATH))
-except Exception as detector_error:
-    MEDIAPIPE_IMPORT_ERROR = str(detector_error)
-    logger.exception("[LIVE WARN] MediaPipe Tasks initialization failed: %s", detector_error)
-
-if OPENCV_AVAILABLE and os.path.isfile(YUNET_MODEL_PATH):
+if _IS_INFERENCE_WORKER:
     try:
-        _yunet_detector = cv2.FaceDetectorYN.create(
-            YUNET_MODEL_PATH, "", (320, 240), 0.6, 0.3, 5000
-        )
+        _face_landmarker = create_face_mesh_detector()
+        if _face_landmarker is None:
+            logger.warning("[LIVE WARN] FaceLandmarker unavailable; expected cascades/face_landmarker.task")
+        else:
+            logger.info("[LIVE OK] MediaPipe FaceLandmarker initialized (model_ready=%s)", os.path.isfile(FACE_TASK_PATH))
     except Exception as detector_error:
-        logger.warning("[LIVE WARN] YuNet fallback unavailable: %s", detector_error)
+        MEDIAPIPE_IMPORT_ERROR = f"FaceLandmarker initialization failed: {detector_error}"
+        logger.exception("[LIVE WARN] FaceLandmarker initialization failed")
+
+    try:
+        _pose_landmarker = create_pose_detector()
+        if _pose_landmarker is None:
+            logger.warning("[LIVE WARN] PoseLandmarker Lite unavailable; expected cascades/pose_landmarker_lite.task")
+        else:
+            logger.info("[LIVE OK] MediaPipe PoseLandmarker initialized (model_ready=%s)", os.path.isfile(POSE_TASK_PATH))
+    except Exception as detector_error:
+        if MEDIAPIPE_IMPORT_ERROR is None:
+            MEDIAPIPE_IMPORT_ERROR = f"PoseLandmarker initialization failed: {detector_error}"
+        logger.exception("[LIVE WARN] PoseLandmarker initialization failed")
+
+    if OPENCV_AVAILABLE and os.path.isfile(YUNET_MODEL_PATH):
+        try:
+            _yunet_detector = cv2.FaceDetectorYN.create(
+                YUNET_MODEL_PATH, "", (320, 240), 0.6, 0.3, 5000
+            )
+        except Exception as detector_error:
+            logger.warning("[LIVE WARN] YuNet fallback unavailable: %s", detector_error)
+else:
+    logger.info("[LIVE] MediaPipe Tasks initialization is isolated in the inference worker.")
 
 _head_pose_samples = {}
 _gaze_calibration = {}
 _metric_smoothing = {}
 _head_pose_lock = threading.Lock()
+
+_WORKER_PROTOCOL_PREFIX = "PRESENOVA_LIVE_WORKER:"
+_WORKER_STARTUP_TIMEOUT_SECONDS = 60
+_FRAME_INFERENCE_TIMEOUT_SECONDS = 10
+_FRAME_QUEUE_MAX_AGE_SECONDS = 4
+_frame_queue = queue.Queue(maxsize=1)
+_inference_control_queue = queue.Queue(maxsize=64)
+_frame_dispatch_thread = None
+_frame_dispatch_thread_lock = threading.Lock()
+_inference_worker_lock = threading.Lock()
+_inference_worker_status_lock = threading.Lock()
+_inference_worker_process = None
+_inference_worker_output = None
+_inference_worker_status = {
+    "ready": False,
+    "face_landmarker_initialized": False,
+    "pose_landmarker_initialized": False,
+    "yunet_fallback_ready": False,
+    "error": None,
+}
+_inference_request_id = 0
+_active_frame_sessions = set()
+_active_frame_lock = threading.Lock()
+_frame_processing_started_at = None
 
 def get_session_detector_and_lock(session_id: str):
     return _face_landmarker, _vision_lock
@@ -195,6 +233,7 @@ def release_session_detector(session_id: str):
         _head_pose_samples.pop(session_id, None)
         _gaze_calibration.pop(session_id, None)
         _metric_smoothing.pop(session_id, None)
+    _release_inference_worker_session(session_id)
 
 
 def init_face_mesh():
@@ -771,6 +810,527 @@ def analyze_webcam_frame(base64_image_data: str, session=None) -> dict:
         )
 
 
+class _InferenceSession:
+    def __init__(self, session_id):
+        self.id = str(session_id)
+
+
+def _write_inference_worker_message(message):
+    sys.stdout.write(
+        _WORKER_PROTOCOL_PREFIX
+        + json.dumps(message, separators=(",", ":"), allow_nan=False)
+        + "\n"
+    )
+    sys.stdout.flush()
+
+
+def _run_isolated_inference_worker():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    logger.setLevel(logging.INFO)
+    _write_inference_worker_message({
+        "kind": "ready",
+        "opencv_available": OPENCV_AVAILABLE,
+        "opencv_version": cv2.__version__ if OPENCV_AVAILABLE else None,
+        "mediapipe_available": MEDIAPIPE_AVAILABLE,
+        "mediapipe_version": MEDIAPIPE_VERSION,
+        "face_task_model_ready": os.path.isfile(FACE_TASK_PATH),
+        "pose_task_model_ready": os.path.isfile(POSE_TASK_PATH),
+        "face_landmarker_initialized": _face_landmarker is not None,
+        "pose_landmarker_initialized": _pose_landmarker is not None,
+        "yunet_fallback_ready": _yunet_detector is not None,
+    })
+    for line in sys.stdin:
+        request_data = None
+        try:
+            request_data = json.loads(line)
+            request_id = request_data.get("request_id")
+            session_id = request_data.get("session_id")
+            if request_data.get("action") == "release_session":
+                release_session_detector(session_id)
+                response = {"kind": "released", "request_id": request_id}
+            else:
+                metrics = analyze_webcam_frame(
+                    request_data.get("frame"),
+                    _InferenceSession(session_id),
+                )
+                response = {
+                    "kind": "result",
+                    "request_id": request_id,
+                    "metrics": metrics,
+                }
+            _write_inference_worker_message(response)
+        except Exception:
+            logger.exception("[LIVE WORKER] Request failed")
+            try:
+                _write_inference_worker_message({
+                    "kind": "result",
+                    "request_id": request_data.get("request_id") if isinstance(request_data, dict) else None,
+                    "error": True,
+                    "metrics": _unmeasured_visual_result(
+                        "Isolated landmark processing failed; retrying with the next frame.",
+                        analysis_status="processing_error",
+                    ),
+                })
+            except Exception:
+                logger.exception("[LIVE WORKER] Could not serialize processing error")
+
+
+def _read_inference_worker_output(process, output_queue):
+    try:
+        if process.stdout is None:
+            return
+        for line in process.stdout:
+            if not line.startswith(_WORKER_PROTOCOL_PREFIX):
+                logger.info("[LIVE WORKER OUTPUT] %s", line.strip()[:300])
+                continue
+            try:
+                output_queue.put(json.loads(line[len(_WORKER_PROTOCOL_PREFIX):]))
+            except (json.JSONDecodeError, queue.Full):
+                logger.exception("[LIVE WORKER] Invalid or excess worker output")
+    except (OSError, ValueError):
+        logger.exception("[LIVE WORKER] Output reader failed")
+    finally:
+        try:
+            output_queue.put_nowait({"kind": "worker_exited"})
+        except queue.Full:
+            pass
+        if _inference_worker_process is process:
+            _set_inference_worker_status(
+                ready=False,
+                starting=False,
+                error="Inference worker exited unexpectedly.",
+            )
+
+
+def _terminate_inference_process(process, reason):
+    if process is None:
+        return True
+    if process.poll() is None:
+        logger.error("[LIVE WORKER] Terminating isolated inference process: %s", reason)
+        try:
+            process.kill()
+            process.wait(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            logger.exception("[LIVE WORKER] Could not confirm inference process termination")
+            return False
+    for stream in (process.stdin, process.stdout):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                logger.debug("[LIVE WORKER] Worker pipe was already closed")
+    return True
+
+
+def _set_inference_worker_status(**values):
+    with _inference_worker_status_lock:
+        _inference_worker_status.update(values)
+
+
+def _ensure_inference_worker():
+    global _inference_worker_process, _inference_worker_output
+    with _inference_worker_lock:
+        if _inference_worker_process is not None and _inference_worker_process.poll() is None:
+            with _inference_worker_status_lock:
+                if _inference_worker_status.get("ready"):
+                    return True
+        if _inference_worker_process is not None:
+            if not _terminate_inference_process(_inference_worker_process, "worker not ready"):
+                return False
+            _inference_worker_process = None
+            _inference_worker_output = None
+
+        _set_inference_worker_status(ready=False, starting=True, error=None)
+        worker_env = os.environ.copy()
+        worker_env[_INFERENCE_WORKER_ENV] = "1"
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    "import phase_live; phase_live._run_isolated_inference_worker()",
+                ],
+                cwd=BASE_DIR,
+                env=worker_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            logger.exception("[LIVE WORKER] Could not start isolated inference process")
+            _set_inference_worker_status(starting=False, error=str(exc))
+            return False
+
+        output_queue = queue.Queue(maxsize=4)
+        reader = threading.Thread(
+            target=_read_inference_worker_output,
+            args=(process, output_queue),
+            name="live-inference-output",
+            daemon=True,
+        )
+        reader.start()
+        try:
+            message = output_queue.get(timeout=_WORKER_STARTUP_TIMEOUT_SECONDS)
+        except queue.Empty:
+            _terminate_inference_process(process, "worker startup timed out")
+            _set_inference_worker_status(
+                ready=False,
+                starting=False,
+                error="Inference worker did not initialize before startup deadline.",
+            )
+            return False
+
+        if message.get("kind") != "ready":
+            _terminate_inference_process(process, "invalid worker startup response")
+            error = message.get("error", "Inference worker exited before readiness.")
+            _set_inference_worker_status(ready=False, starting=False, error=error)
+            return False
+
+        _inference_worker_process = process
+        _inference_worker_output = output_queue
+        _set_inference_worker_status(
+            **message,
+            ready=True,
+            starting=False,
+            error=None,
+        )
+        logger.info(
+            "[LIVE WORKER] Ready pid=%s mediapipe=%s face=%s pose=%s",
+            process.pid,
+            message.get("mediapipe_version"),
+            message.get("face_landmarker_initialized"),
+            message.get("pose_landmarker_initialized"),
+        )
+        return True
+
+
+def _reset_inference_worker(reason, expected_process=None):
+    global _inference_worker_process, _inference_worker_output
+    with _inference_worker_lock:
+        process = _inference_worker_process
+        if expected_process is not None and process is not expected_process:
+            return True
+        if not _terminate_inference_process(process, reason):
+            _set_inference_worker_status(ready=False, starting=False, error=reason)
+            return False
+        _inference_worker_process = None
+        _inference_worker_output = None
+        _set_inference_worker_status(ready=False, starting=False, error=reason)
+        return True
+
+
+def _run_inference_request(frame_data, session_id):
+    global _inference_request_id
+    if not _ensure_inference_worker():
+        return _unmeasured_visual_result(
+            "The isolated landmark worker is unavailable; retrying with the next frame.",
+            analysis_status="processing_error",
+        )
+
+    process = _inference_worker_process
+    output_queue = _inference_worker_output
+    if process is None or process.stdin is None or output_queue is None:
+        return _unmeasured_visual_result(
+            "The isolated landmark worker is unavailable; retrying with the next frame.",
+            analysis_status="processing_error",
+        )
+
+    _inference_request_id += 1
+    request_id = _inference_request_id
+    payload = {
+        "kind": "frame",
+        "request_id": request_id,
+        "session_id": str(session_id),
+        "frame": frame_data,
+    }
+    try:
+        process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        process.stdin.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        logger.exception("[LIVE WORKER] Could not send frame to inference process")
+        _reset_inference_worker("failed to send frame", process)
+        return _unmeasured_visual_result(
+            "The landmark worker stopped while receiving a frame; it will restart.",
+            analysis_status="processing_error",
+        )
+
+    try:
+        message = output_queue.get(timeout=_FRAME_INFERENCE_TIMEOUT_SECONDS)
+    except queue.Empty:
+        _reset_inference_worker(
+            f"landmark inference exceeded {_FRAME_INFERENCE_TIMEOUT_SECONDS}s",
+            process,
+        )
+        return _unmeasured_visual_result(
+            "Landmark inference timed out; the isolated worker was restarted.",
+            analysis_status="processing_error",
+        )
+
+    if message.get("kind") != "result" or message.get("request_id") != request_id:
+        _reset_inference_worker("invalid or terminated inference response", process)
+        return _unmeasured_visual_result(
+            "The landmark worker stopped before returning a result; it will restart.",
+            analysis_status="processing_error",
+        )
+
+    metrics = message.get("metrics")
+    if not isinstance(metrics, dict):
+        logger.error("[LIVE WORKER] Frame result had an invalid shape request_id=%s", request_id)
+        _reset_inference_worker("invalid inference result shape", process)
+        return _unmeasured_visual_result(
+            "The landmark worker returned an invalid result; it will restart.",
+            analysis_status="processing_error",
+        )
+    return metrics
+
+
+def _release_inference_worker_session(session_id):
+    if _IS_INFERENCE_WORKER or not session_id:
+        return
+    try:
+        _inference_control_queue.put_nowait(str(session_id))
+    except queue.Full:
+        logger.warning("[LIVE WORKER] Session cleanup queue is full; session=%s", str(session_id)[:8])
+
+
+def _send_inference_worker_cleanup(session_id):
+    if not _ensure_inference_worker():
+        return
+    process = _inference_worker_process
+    output_queue = _inference_worker_output
+    if process is None or process.stdin is None or output_queue is None:
+        return
+    global _inference_request_id
+    _inference_request_id += 1
+    request_id = _inference_request_id
+    try:
+        process.stdin.write(json.dumps({
+            "action": "release_session",
+            "request_id": request_id,
+            "session_id": str(session_id),
+        }) + "\n")
+        process.stdin.flush()
+        message = output_queue.get(timeout=2)
+    except (BrokenPipeError, OSError, ValueError, queue.Empty):
+        logger.warning("[LIVE WORKER] Session cleanup did not complete session=%s", str(session_id)[:8])
+        _reset_inference_worker("session cleanup failed", process)
+        return
+    if message.get("kind") != "released" or message.get("request_id") != request_id:
+        logger.warning("[LIVE WORKER] Unexpected cleanup response session=%s", str(session_id)[:8])
+        _reset_inference_worker("invalid session cleanup response", process)
+
+
+def _frame_dispatch_loop():
+    global _frame_processing_started_at
+    while True:
+        try:
+            cleanup_session_id = _inference_control_queue.get_nowait()
+        except queue.Empty:
+            cleanup_session_id = None
+        if cleanup_session_id:
+            try:
+                _send_inference_worker_cleanup(cleanup_session_id)
+            finally:
+                _inference_control_queue.task_done()
+            continue
+
+        try:
+            item = _frame_queue.get(timeout=0.25)
+        except queue.Empty:
+            continue
+
+        session, session_id_str, sid, frame_data, frame_id, socketio, queued_at = item
+        with _active_frame_lock:
+            _active_frame_sessions.add(session_id_str)
+            _frame_processing_started_at = time.perf_counter()
+        try:
+            if time.perf_counter() - queued_at > _FRAME_QUEUE_MAX_AGE_SECONDS:
+                metrics = _unmeasured_visual_result(
+                    "This frame expired in the bounded worker queue; waiting for a fresh frame.",
+                    analysis_status="invalid_frame",
+                )
+            else:
+                metrics = _run_inference_request(frame_data, session_id_str)
+            process_video_frame(
+                session,
+                session_id_str,
+                sid,
+                frame_id,
+                socketio,
+                metrics,
+            )
+        except Exception:
+            logger.exception(
+                "[LIVE FRAME] Dispatcher failed session=%s frame=%s",
+                session_id_str[:8], frame_id,
+            )
+            _emit_frame_processing_error(socketio, sid, session_id_str, frame_id)
+        finally:
+            with _active_frame_lock:
+                _active_frame_sessions.discard(session_id_str)
+                _frame_processing_started_at = None
+            _frame_queue.task_done()
+
+
+def _ensure_frame_dispatcher():
+    global _frame_dispatch_thread
+    with _frame_dispatch_thread_lock:
+        if _frame_dispatch_thread is not None and _frame_dispatch_thread.is_alive():
+            return
+        _frame_dispatch_thread = threading.Thread(
+            target=_frame_dispatch_loop,
+            name="live-frame-dispatcher",
+            daemon=True,
+        )
+        _frame_dispatch_thread.start()
+
+
+def _warm_inference_worker():
+    try:
+        _ensure_inference_worker()
+    except Exception:
+        logger.exception("[LIVE WORKER] Background initialization failed")
+
+
+def _emit_live_feedback(socketio, sid, session_id_str, frame_id, feedback, started_at):
+    try:
+        socketio.emit(
+            "realtime_feedback",
+            feedback,
+            room=sid,
+            namespace="/ws/live-session",
+        )
+        logger.info(
+            "[LIVE FRAME] Feedback emitted session=%s sid=%s frame=%s elapsed_ms=%.1f status=%s available=%s",
+            session_id_str[:8], str(sid)[:8], frame_id,
+            (time.perf_counter() - started_at) * 1000,
+            feedback.get("analysis_status"),
+            feedback.get("metric_availability"),
+        )
+    except Exception:
+        logger.exception(
+            "[LIVE FRAME] Feedback emission failed session=%s frame=%s",
+            session_id_str[:8], frame_id,
+        )
+
+
+def _schedule_live_feedback(socketio, sid, session_id_str, frame_id, feedback, started_at):
+    try:
+        socketio.start_background_task(
+            _emit_live_feedback,
+            socketio,
+            sid,
+            session_id_str,
+            frame_id,
+            feedback,
+            started_at,
+        )
+    except Exception:
+        logger.exception(
+            "[LIVE FRAME] Could not schedule feedback session=%s frame=%s",
+            session_id_str[:8], frame_id,
+        )
+
+
+def _emit_frame_processing_error(socketio, sid, session_id_str, frame_id):
+    _schedule_live_feedback(
+        socketio,
+        sid,
+        session_id_str,
+        frame_id,
+        {
+            "frame_id": frame_id,
+            "face_detected": False,
+            "processing_error": True,
+            "analysis_status": "processing_error",
+            "metric_availability": {
+                "eye_contact": False,
+                "posture": False,
+                "head_movement": False,
+                "confidence": False,
+                "facial_blendshapes": False,
+            },
+            "hint": "Visual analysis failed for this frame; keeping the last valid measurements.",
+        },
+        time.perf_counter(),
+    )
+
+
+def process_video_frame(session, session_id_str, sid, frame_id, socketio, metrics):
+    started_at = time.perf_counter()
+    try:
+        if not isinstance(metrics, dict):
+            raise TypeError("Inference worker returned a non-object result.")
+        session.increment_metric("video_frames_analyzed")
+        face_detected = metrics.get("face_detected", False)
+        if face_detected:
+            session.increment_metric("video_frames_with_face")
+
+        eye_score = metrics.get("eye_contact")
+        posture_score = metrics.get("posture")
+        head_movement_score = metrics.get("head_movement")
+        confidence_score = metrics.get("confidence")
+        facial_blendshapes = metrics.get("facial_blendshapes")
+        if eye_score is not None:
+            session.update_metrics("eye_contact_scores", eye_score)
+            session.increment_metric("video_frames_with_gaze")
+        if posture_score is not None:
+            session.update_metrics("posture_scores", posture_score)
+            session.increment_metric("video_frames_with_posture")
+        if head_movement_score is not None:
+            session.update_metrics("head_movement_scores", head_movement_score)
+            session.increment_metric("video_frames_with_head_movement")
+        if confidence_score is not None:
+            session.update_metrics("confidence_scores", confidence_score)
+        if isinstance(facial_blendshapes, dict) and facial_blendshapes:
+            session.metrics.setdefault("facial_blendshape_samples", [])
+            session.update_metrics("facial_blendshape_samples", facial_blendshapes)
+
+        feedback = {
+            "frame_id": frame_id,
+            "face_detected": face_detected,
+            "eye_contact": eye_score,
+            "posture": posture_score,
+            "head_movement": head_movement_score,
+            "gaze_calibration_status": metrics.get("gaze_calibration_status", "unavailable"),
+            "hint": metrics.get("hint", "No visual metrics were available for this frame."),
+            "confidence": confidence_score,
+            "emotion": "N/A",
+            "expression": "N/A",
+            "facial_blendshapes": facial_blendshapes,
+            "metric_confidence": metrics.get("metric_confidence", {}),
+            "metric_availability": metrics.get("metric_availability", {}),
+            "analysis_status": metrics.get("analysis_status", "tracking_insufficient"),
+        }
+        _schedule_live_feedback(socketio, sid, session_id_str, frame_id, feedback, started_at)
+    except Exception:
+        logger.exception(
+            "[LIVE FRAME] Metric update failed session=%s frame=%s",
+            session_id_str[:8], frame_id,
+        )
+        try:
+            session.increment_metric("video_frames_dropped")
+        except Exception:
+            logger.exception(
+                "[LIVE FRAME] Could not record dropped frame session=%s frame=%s",
+                session_id_str[:8], frame_id,
+            )
+        _emit_frame_processing_error(socketio, sid, session_id_str, frame_id)
+
+
+def _shutdown_inference_worker():
+    _reset_inference_worker("backend process shutting down")
+
+
+atexit.register(_shutdown_inference_worker)
+
+
 def _detect_live_speech_activity(rms_samples, sample_period_ms=50):
     """Apply the Speech Analyzer RMS gate to browser-sampled microphone levels."""
     if not isinstance(rms_samples, (list, tuple)) or len(rms_samples) < 5:
@@ -874,7 +1434,10 @@ def get_vision_status():
     """
     Reports native CV dependency status for debugging live webcam analysis.
     """
+    with _inference_worker_status_lock:
+        worker_status = dict(_inference_worker_status)
     with _active_frame_lock:
+        processing_busy = _frame_processing_started_at is not None
         processing_elapsed_ms = (
             (time.perf_counter() - _frame_processing_started_at) * 1000
             if _frame_processing_started_at is not None
@@ -892,28 +1455,35 @@ def get_vision_status():
         "mediapipe_error": MEDIAPIPE_IMPORT_ERROR,
         "face_task_model_ready": os.path.isfile(FACE_TASK_PATH),
         "pose_task_model_ready": os.path.isfile(POSE_TASK_PATH),
-        "face_landmarker_initialized": _face_landmarker is not None,
-        "pose_landmarker_initialized": _pose_landmarker is not None,
-        "yunet_fallback_ready": _yunet_detector is not None,
-        "primary_analyzer": "mediapipe_tasks" if _face_landmarker is not None else ("opencv_yunet" if _yunet_detector is not None else None),
-        "frame_processing_busy": _frame_processing_lock.locked(),
+        "face_landmarker_initialized": worker_status.get("face_landmarker_initialized", False),
+        "pose_landmarker_initialized": worker_status.get("pose_landmarker_initialized", False),
+        "yunet_fallback_ready": worker_status.get("yunet_fallback_ready", False),
+        "primary_analyzer": "mediapipe_tasks" if worker_status.get("face_landmarker_initialized") else ("opencv_yunet" if worker_status.get("yunet_fallback_ready") else None),
+        "inference_worker_ready": worker_status.get("ready", False),
+        "inference_worker_starting": worker_status.get("starting", False),
+        "inference_worker_error": worker_status.get("error"),
+        "frame_processing_busy": processing_busy or not _frame_queue.empty(),
         "frame_processing_elapsed_ms": round(processing_elapsed_ms, 1) if processing_elapsed_ms is not None else None,
         "active_frame_session_count": active_frame_session_count,
+        "frame_queue_size": _frame_queue.qsize(),
+        "frame_queue_capacity": _frame_queue.maxsize,
         "socketio_async_mode": os.getenv("SOCKETIO_ASYNC_MODE", "threading"),
     }), 200
 
 
 # ===== WEBSOCKET SOCKET.IO EVENT HANDLERS =====
 
-_active_frame_sessions = set()
-_active_frame_lock = threading.Lock()
-_frame_processing_lock = threading.Lock()
-_frame_processing_started_at = None
-
 def init_socketio_events(socketio):
     """
     Binds WebSocket events to the Flask-SocketIO instance.
     """
+    if not _IS_INFERENCE_WORKER:
+        threading.Thread(
+            target=_warm_inference_worker,
+            name="live-inference-bootstrap",
+            daemon=True,
+        ).start()
+        _ensure_frame_dispatcher()
     
     @socketio.on('connect', namespace='/ws/live-session')
     def on_connect():
@@ -976,118 +1546,11 @@ def init_socketio_events(socketio):
         socketio.emit('session_started', session_data, room=request.sid, namespace='/ws/live-session')
         return session_data
 
-    def process_video_frame(session, session_id_str, sid, frame_data, frame_id):
-        started_at = time.perf_counter()
-        frame_slot_released = False
-
-        def release_frame_slot():
-            nonlocal frame_slot_released
-            global _frame_processing_started_at
-            if frame_slot_released:
-                return
-            frame_slot_released = True
-            with _active_frame_lock:
-                _active_frame_sessions.discard(session_id_str)
-                _frame_processing_started_at = None
-            _frame_processing_lock.release()
-
-        feedback = None
-        try:
-            metrics = analyze_webcam_frame(frame_data, session)
-            session.increment_metric("video_frames_analyzed")
-            face_detected = metrics.get("face_detected", False)
-            if face_detected:
-                session.increment_metric("video_frames_with_face")
-
-            eye_score = metrics.get("eye_contact")
-            posture_score = metrics.get("posture")
-            head_movement_score = metrics.get("head_movement")
-            confidence_score = metrics.get("confidence")
-            facial_blendshapes = metrics.get("facial_blendshapes")
-            if eye_score is not None:
-                session.update_metrics("eye_contact_scores", eye_score)
-                session.increment_metric("video_frames_with_gaze")
-            if posture_score is not None:
-                session.update_metrics("posture_scores", posture_score)
-                session.increment_metric("video_frames_with_posture")
-            if head_movement_score is not None:
-                session.update_metrics("head_movement_scores", head_movement_score)
-                session.increment_metric("video_frames_with_head_movement")
-            if confidence_score is not None:
-                session.update_metrics("confidence_scores", confidence_score)
-            if isinstance(facial_blendshapes, dict) and facial_blendshapes:
-                session.metrics.setdefault("facial_blendshape_samples", [])
-                session.update_metrics("facial_blendshape_samples", facial_blendshapes)
-
-            feedback = {
-                "frame_id": frame_id,
-                "face_detected": face_detected,
-                "eye_contact": eye_score,
-                "posture": posture_score,
-                "head_movement": head_movement_score,
-                "gaze_calibration_status": metrics.get("gaze_calibration_status", "unavailable"),
-                "hint": metrics.get("hint", "No visual metrics were available for this frame."),
-                "confidence": confidence_score,
-                "emotion": "N/A",
-                "expression": "N/A",
-                "facial_blendshapes": facial_blendshapes,
-                "metric_confidence": metrics.get("metric_confidence", {}),
-                "metric_availability": metrics.get("metric_availability", {}),
-                "analysis_status": metrics.get("analysis_status", "tracking_insufficient"),
-            }
-        except Exception:
-            logger.exception(
-                "[LIVE FRAME] Processing failed session=%s frame=%s",
-                session_id_str[:8], frame_id,
-            )
-            try:
-                session.increment_metric("video_frames_dropped")
-            except Exception:
-                logger.exception(
-                    "[LIVE FRAME] Could not record dropped frame session=%s frame=%s",
-                    session_id_str[:8], frame_id,
-                )
-            feedback = {
-                "frame_id": frame_id,
-                "face_detected": False,
-                "processing_error": True,
-                "analysis_status": "processing_error",
-                "metric_availability": {
-                    "eye_contact": False,
-                    "posture": False,
-                    "head_movement": False,
-                    "confidence": False,
-                    "facial_blendshapes": False,
-                },
-                "hint": "Visual analysis failed for this frame; keeping the last valid measurements.",
-            }
-        finally:
-            release_frame_slot()
-
-        if feedback is not None:
-            try:
-                socketio.emit(
-                    'realtime_feedback', feedback, room=sid, namespace='/ws/live-session'
-                )
-                logger.info(
-                    "[LIVE FRAME] Feedback emitted session=%s sid=%s frame=%s elapsed_ms=%.1f status=%s available=%s",
-                    session_id_str[:8], str(sid)[:8], frame_id,
-                    (time.perf_counter() - started_at) * 1000,
-                    feedback.get("analysis_status"),
-                    feedback.get("metric_availability"),
-                )
-            except Exception:
-                logger.exception(
-                    "[LIVE FRAME] Feedback emission failed session=%s frame=%s",
-                    session_id_str[:8], frame_id,
-                )
-
     @socketio.on('video_frame', namespace='/ws/live-session')
     def on_video_frame(data):
         """
-        Accepts a frame for background processing and acknowledges it immediately.
+        Enqueues at most one waiting frame and acknowledges immediately.
         """
-        global _frame_processing_started_at
         if not isinstance(data, dict):
             return {'dropped': True, 'reason': 'invalid_frame', 'message': 'Invalid frame payload.'}
         session_id = data.get('session_id')
@@ -1117,9 +1580,14 @@ def init_socketio_events(socketio):
         )
         session.increment_metric("video_frames_received")
 
-        # Admit one frame process-wide; live frames are disposable, so never queue
-        # work behind a slow detector on a constrained server.
-        if not _frame_processing_lock.acquire(blocking=False):
+        session_id_str = str(session_id)
+        sid = request.sid
+        queued_at = time.perf_counter()
+        try:
+            _frame_queue.put_nowait(
+                (session, session_id_str, sid, frame_data, frame_id, socketio, queued_at)
+            )
+        except queue.Full:
             session.increment_metric("video_frames_dropped")
             with _active_frame_lock:
                 processing_ms = (
@@ -1128,51 +1596,22 @@ def init_socketio_events(socketio):
                     else None
                 )
             logger.warning(
-                "[LIVE ACK] Rejected busy frame session=%s frame=%s processing_ms=%s",
-                str(session_id)[:8], frame_id,
+                "[LIVE ACK] Rejected full queue session=%s frame=%s processing_ms=%s queued=%s",
+                session_id_str[:8], frame_id,
                 f"{processing_ms:.1f}" if processing_ms is not None else "unknown",
+                _frame_queue.qsize(),
             )
             return {
                 'frame_id': frame_id,
                 'dropped': True,
                 'reason': 'busy',
-                'message': 'A previous frame is still being analyzed; retrying shortly.',
-                'retry_after_ms': 750,
+                'message': 'Visual analysis is busy; this frame was skipped.',
+                'retry_after_ms': 500,
             }
 
-        session_id_str = str(session_id)
-        sid = request.sid
-        worker_started = False
-        try:
-            with _active_frame_lock:
-                _active_frame_sessions.add(session_id_str)
-                _frame_processing_started_at = time.perf_counter()
-            socketio.start_background_task(
-                process_video_frame, session, session_id_str, sid, frame_data, frame_id
-            )
-            worker_started = True
-        except Exception:
-            logger.exception(
-                "[LIVE FRAME] Could not start background inference session=%s frame=%s",
-                session_id_str[:8], frame_id,
-            )
-        finally:
-            if not worker_started:
-                with _active_frame_lock:
-                    _active_frame_sessions.discard(session_id_str)
-                    _frame_processing_started_at = None
-                _frame_processing_lock.release()
-        if not worker_started:
-            session.increment_metric("video_frames_dropped")
-            return {
-                'frame_id': frame_id,
-                'dropped': True,
-                'reason': 'worker_unavailable',
-                'message': 'Visual analysis could not start; keeping the last measurements.',
-            }
         logger.info(
-            "[LIVE ACK] Accepted session=%s sid=%s frame=%s; inference dispatched asynchronously",
-            session_id_str[:8], str(sid)[:8], frame_id,
+            "[LIVE ACK] Accepted session=%s sid=%s frame=%s queue=%s; inference dispatched",
+            session_id_str[:8], str(sid)[:8], frame_id, _frame_queue.qsize(),
         )
         return {'frame_id': frame_id, 'dropped': False, 'accepted': True}
 
