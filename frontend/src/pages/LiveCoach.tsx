@@ -568,7 +568,7 @@ const LiveCoach: React.FC = () => {
                         </div>
                         {gazeAvailable && eye !== null && <Ring value={eye} />}
                       </div>
-                      <p>{gazeAvailable ? 'Estimated from iris position relative to eye landmarks after lens-facing calibration.' : realtimeFeedback.gazeCalibrationStatus === 'calibrating' ? 'For three seconds, look toward the camera lens to calibrate gaze.' : realtimeFeedback.hint}</p>
+                      <p>{gazeAvailable ? 'Estimated from iris position relative to eye landmarks after lens-facing calibration.' : realtimeFeedback.gazeCalibrationStatus === 'calibrating' ? 'Look toward the camera lens briefly to calibrate gaze.' : realtimeFeedback.hint}</p>
                     </div>
 
                     <div className="lc-metric">
@@ -613,7 +613,7 @@ const LiveCoach: React.FC = () => {
                         </div>
                         {trackingProxyAvailable && conf !== null && <Ring value={conf} />}
                       </div>
-                      <p>{trackingProxyAvailable ? 'Weighted composite of available gaze, posture and head steadiness measurements.' : realtimeFeedback.hint}</p>
+                      <p>{trackingProxyAvailable ? 'Estimated from valid facial and pose landmarks and continuity across consecutive frames.' : realtimeFeedback.hint}</p>
                     </div>
 
                     <div className="lc-metric">

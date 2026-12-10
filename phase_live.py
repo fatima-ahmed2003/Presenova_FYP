@@ -1615,6 +1615,72 @@ def init_socketio_events(socketio):
         )
         return {'frame_id': frame_id, 'dropped': False, 'accepted': True}
 
+    @socketio.on('visual_metrics', namespace='/ws/live-session')
+    def on_visual_metrics(data):
+        """Store browser-computed landmark metrics for the existing session report."""
+        if not isinstance(data, dict):
+            return {'accepted': False, 'reason': 'invalid_payload'}
+        session_id = data.get('session_id')
+        metrics = data.get('metrics', data)
+        if not session_id or not isinstance(metrics, dict):
+            return {'accepted': False, 'reason': 'invalid_payload'}
+        session = PresentationSession.get_by_id(session_id)
+        if not session or session.status not in ('STREAMING', 'INTERRUPTED_Q&A'):
+            return {'accepted': False, 'reason': 'session_unavailable'}
+
+        def valid_score(key):
+            value = metrics.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            try:
+                score = float(value)
+            except OverflowError:
+                return None
+            return round(score, 2) if math.isfinite(score) and 0 <= score <= 100 else None
+
+        eye_contact = valid_score('eye_contact')
+        posture = valid_score('posture')
+        head_movement = valid_score('head_movement')
+        confidence = valid_score('confidence')
+        face_detected = metrics.get('face_detected') is True
+        session.increment_metric("video_frames_received")
+        session.increment_metric("video_frames_analyzed")
+        if face_detected:
+            session.increment_metric("video_frames_with_face")
+        if eye_contact is not None:
+            session.update_metrics("eye_contact_scores", eye_contact)
+            session.increment_metric("video_frames_with_gaze")
+        if posture is not None:
+            session.update_metrics("posture_scores", posture)
+            session.increment_metric("video_frames_with_posture")
+        if head_movement is not None:
+            session.update_metrics("head_movement_scores", head_movement)
+            session.increment_metric("video_frames_with_head_movement")
+        if confidence is not None:
+            session.update_metrics("confidence_scores", confidence)
+
+        blendshapes = metrics.get('facial_blendshapes')
+        measured_blendshapes = {}
+        if isinstance(blendshapes, dict):
+            for name, value in blendshapes.items():
+                if not isinstance(name, str) or len(name) > 64 or isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                try:
+                    coefficient = float(value)
+                except OverflowError:
+                    continue
+                if math.isfinite(coefficient) and 0 <= coefficient <= 1:
+                    measured_blendshapes[name] = round(coefficient, 4)
+            if measured_blendshapes:
+                session.update_metrics("facial_blendshape_samples", measured_blendshapes)
+
+        logger.debug(
+            "[LIVE BROWSER METRICS] session=%s face=%s gaze=%s posture=%s head=%s tracking=%s blendshapes=%s",
+            str(session_id)[:8], face_detected, eye_contact is not None, posture is not None,
+            head_movement is not None, confidence is not None, bool(measured_blendshapes),
+        )
+        return {'accepted': True}
+
     @socketio.on('audio_chunk', namespace='/ws/live-session')
     def on_audio_chunk(data):
         """

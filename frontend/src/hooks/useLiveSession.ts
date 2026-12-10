@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { API_BASE_URL, submitPresentationSession } from '../services/api';
+import type { LiveVisionAnalyzer, LiveVisionMetrics } from '../services/liveVision';
 
 export type SessionStatus = 'IDLE' | 'CONNECTING' | 'STREAMING' | 'INTERRUPTED_Q&A' | 'REPORT_GENERATING' | 'FINISHED';
 export type VisualAnalysisStatus =
@@ -50,6 +51,11 @@ interface MicrophoneAcquisition {
   leases: number;
   settled: boolean;
 }
+
+type LiveVisionWorkerMessage =
+  | { type: 'ready'; readiness: { faceLandmarker: boolean; poseLandmarker: boolean; warning: string | null } }
+  | { type: 'result'; requestId: number; inferenceMs: number; result: LiveVisionMetrics }
+  | { type: 'error'; requestId?: number; message: string };
 
 const staleMetricFlags = (feedback: RealtimeFeedback) => ({
   eyeContact: feedback.metricStale.eyeContact || feedback.eyeContact !== null,
@@ -136,11 +142,26 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   const pendingStartRef = useRef<{ attempt: number; payload: { user_id: string; topic: string } } | null>(null);
   const isFinishingRef = useRef(false);
   const videoIntervalRef = useRef<any>(null);
-  const videoFrameInFlightRef = useRef<number | null>(null);
-  const videoFrameWatchdogRef = useRef<any>(null);
-  const videoRetryAfterRef = useRef(0);
   const lastFeedbackFrameRef = useRef(0);
   const visualAnalysisStartedAtRef = useRef<number | null>(null);
+  const visionWorkerRef = useRef<Worker | null>(null);
+  const visionWorkerDisabledRef = useRef(false);
+  const visionFallbackRef = useRef<LiveVisionAnalyzer | null>(null);
+  const visionInitializedRef = useRef(false);
+  const visionReadyRef = useRef(false);
+  const visionInFlightRef = useRef(false);
+  const visionCaptureActiveRef = useRef(false);
+  const visionRequestIdRef = useRef(0);
+  const visionRequestSessionRef = useRef<string | null>(null);
+  const visionWatchdogRef = useRef<any>(null);
+  const pendingVisionInferenceRef = useRef<Promise<void> | null>(null);
+  const resolvePendingVisionRef = useRef<(() => void) | null>(null);
+  const scheduleVisionFrameRef = useRef<(delay?: number) => void>(() => undefined);
+  const latestVisualMetricsRef = useRef<(LiveVisionMetrics & { session_id: string }) | null>(null);
+  const lastVisualReportAtRef = useRef(0);
+  const lastVisualUiUpdateAtRef = useRef(0);
+  const browserVisionHandlerRef = useRef<(metrics: LiveVisionMetrics) => void>(() => undefined);
+  const workerMessageHandlerRef = useRef<(message: LiveVisionWorkerMessage) => void>(() => undefined);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioIntervalRef = useRef<any>(null);
   const audioStreamRef = useRef<MediaStream | null>(null);
@@ -148,20 +169,6 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   const audioRmsSamplesRef = useRef<number[]>([]);
   const audioContextRef = useRef<AudioContext | null>(null);
   const microphoneRequestRef = useRef<MicrophoneAcquisition | null>(null);
-
-  const clearVideoFrameWatchdog = () => {
-    if (videoFrameWatchdogRef.current) {
-      clearTimeout(videoFrameWatchdogRef.current);
-      videoFrameWatchdogRef.current = null;
-    }
-  };
-
-  const releaseVideoFrame = (frameId: number) => {
-    if (videoFrameInFlightRef.current !== frameId) return false;
-    clearVideoFrameWatchdog();
-    videoFrameInFlightRef.current = null;
-    return true;
-  };
 
   const releaseMicrophoneAcquisition = (acquisition: MicrophoneAcquisition, releaseAll = false) => {
     acquisition.leases = releaseAll ? 0 : Math.max(0, acquisition.leases - 1);
@@ -174,6 +181,161 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
         microphoneRequestRef.current = null;
       }
     }
+  };
+
+  const reportVisualMetrics = (metrics: LiveVisionMetrics, force = false) => {
+    const activeSessionId = sessionIdRef.current;
+    if (!activeSessionId) return;
+    const payload = { ...metrics, session_id: activeSessionId };
+    latestVisualMetricsRef.current = payload;
+    const socket = socketRef.current;
+    if (!socket?.connected || (!force && Date.now() - lastVisualReportAtRef.current < 500)) return;
+    lastVisualReportAtRef.current = Date.now();
+    socket.emit('visual_metrics', payload, (ack: { accepted?: boolean } | undefined) => {
+      if (ack?.accepted !== true) {
+        console.warn('Live Coach browser metrics were not saved to the session report.');
+      }
+    });
+  };
+
+  const flushVisualMetrics = () => new Promise<void>((resolve) => {
+    const payload = latestVisualMetricsRef.current;
+    const socket = socketRef.current;
+    if (!payload || !socket?.connected) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    }, 1500);
+    socket.emit('visual_metrics', payload, (ack: { accepted?: boolean } | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (ack?.accepted !== true) console.warn('Final browser visual metrics were not acknowledged.');
+      resolve();
+    });
+  });
+
+  const applyBrowserMetrics = (metrics: LiveVisionMetrics) => {
+    const finiteNumber = (value: number | null) =>
+      typeof value === 'number' && Number.isFinite(value) ? value : null;
+    const eyeContact = finiteNumber(metrics.eye_contact);
+    const posture = finiteNumber(metrics.posture);
+    const headMovement = finiteNumber(metrics.head_movement);
+    const confidence = finiteNumber(metrics.confidence);
+    const blendshapes = metrics.facial_blendshapes
+      ? Object.fromEntries(Object.entries(metrics.facial_blendshapes).filter(([, value]) =>
+        Number.isFinite(value)
+      ))
+      : null;
+    const hasBlendshapes = !!blendshapes && Object.keys(blendshapes).length > 0;
+
+    const now = Date.now();
+    if (now - lastVisualUiUpdateAtRef.current >= 200) {
+      lastVisualUiUpdateAtRef.current = now;
+      setRealtimeFeedback((current) => {
+        const metricStale = {
+          eyeContact: eyeContact === null ? current.metricStale.eyeContact || current.eyeContact !== null : false,
+          posture: posture === null ? current.metricStale.posture || current.posture !== null : false,
+          headMovement: headMovement === null ? current.metricStale.headMovement || current.headMovement !== null : false,
+          confidence: confidence === null ? current.metricStale.confidence || current.confidence !== null : false,
+          facialBlendshapes: !hasBlendshapes
+            ? current.metricStale.facialBlendshapes || current.facialBlendshapes !== null
+            : false,
+        };
+        return {
+          ...current,
+          eyeContact: eyeContact ?? current.eyeContact,
+          posture: posture ?? current.posture,
+          headMovement: headMovement ?? current.headMovement,
+          confidence: confidence ?? current.confidence,
+          facialBlendshapes: hasBlendshapes ? blendshapes : current.facialBlendshapes,
+          faceDetected: metrics.face_detected,
+          gazeCalibrationStatus: metrics.gaze_calibration_status,
+          metricConfidence: {
+            eyeContact: finiteNumber(metrics.metric_confidence.eye_contact) ?? current.metricConfidence.eyeContact,
+            posture: finiteNumber(metrics.metric_confidence.posture) ?? current.metricConfidence.posture,
+            headMovement: finiteNumber(metrics.metric_confidence.head_movement) ?? current.metricConfidence.headMovement,
+          },
+          analysisStatus: metrics.analysis_status,
+          hint: metrics.hint,
+          lastFeedbackAt: now,
+          metricStale,
+          measurementsStale: Object.values(metricStale).some(Boolean),
+        };
+      });
+    }
+    reportVisualMetrics(metrics);
+  };
+  browserVisionHandlerRef.current = applyBrowserMetrics;
+
+  const finishVisionRequest = () => {
+    if (visionWatchdogRef.current) {
+      clearTimeout(visionWatchdogRef.current);
+      visionWatchdogRef.current = null;
+    }
+    visionInFlightRef.current = false;
+    resolvePendingVisionRef.current?.();
+    resolvePendingVisionRef.current = null;
+    pendingVisionInferenceRef.current = null;
+    visionRequestSessionRef.current = null;
+  };
+
+  workerMessageHandlerRef.current = (message) => {
+    if (message.type === 'ready') {
+      if (visionWatchdogRef.current) clearTimeout(visionWatchdogRef.current);
+      visionWatchdogRef.current = null;
+      visionReadyRef.current = true;
+      setRealtimeFeedback((current) => ({
+        ...current,
+        analysisStatus: 'initializing',
+        hint: message.readiness.warning
+          ? `Browser analysis is ready with a detector unavailable: ${message.readiness.warning}`
+          : 'Browser visual models are ready; waiting for a valid camera frame.',
+      }));
+      scheduleVisionFrameRef.current(0);
+      return;
+    }
+    if (message.type === 'result') {
+      if (message.requestId !== visionRequestIdRef.current) return;
+      const requestSessionId = visionRequestSessionRef.current;
+      finishVisionRequest();
+      if (requestSessionId !== sessionIdRef.current) {
+        scheduleVisionFrameRef.current(0);
+        return;
+      }
+      browserVisionHandlerRef.current(message.result);
+      const targetPeriod = Math.max(100, Math.min(200, message.inferenceMs * 1.5));
+      const nextDelay = Math.max(0, targetPeriod - message.inferenceMs);
+      scheduleVisionFrameRef.current(nextDelay);
+      return;
+    }
+    if (message.requestId !== undefined && message.requestId !== visionRequestIdRef.current) return;
+    if (message.requestId !== undefined) finishVisionRequest();
+    else {
+      if (visionWatchdogRef.current) clearTimeout(visionWatchdogRef.current);
+      visionWatchdogRef.current = null;
+      visionWorkerRef.current?.terminate();
+      visionWorkerRef.current = null;
+      visionWorkerDisabledRef.current = true;
+      visionReadyRef.current = false;
+      visionInitializedRef.current = false;
+    }
+    setRealtimeFeedback((current) => {
+      const metricStale = staleMetricFlags(current);
+      return {
+        ...current,
+        analysisStatus: 'landmarks_unavailable',
+        hint: `Browser visual analysis is unavailable: ${message.message}`,
+        metricStale,
+        measurementsStale: Object.values(metricStale).some(Boolean),
+      };
+    });
+    scheduleVisionFrameRef.current(1000);
   };
 
   const clearSessionStartTimer = () => {
@@ -248,6 +410,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       console.log('Connected to live session socket namespace');
       const pending = pendingStartRef.current;
       if (pending) emitStartSession(socket, pending.attempt);
+      else if (latestVisualMetricsRef.current) reportVisualMetrics(latestVisualMetricsRef.current, true);
     });
 
     socket.on('session_started', handleSessionStarted);
@@ -258,9 +421,6 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
         return;
       }
       if (typeof data.frame_id === 'number') {
-        if (videoFrameInFlightRef.current === data.frame_id) {
-          releaseVideoFrame(data.frame_id);
-        }
         if (data.frame_id <= lastFeedbackFrameRef.current) {
           console.warn('Ignoring stale Live Coach feedback frame:', data.frame_id);
           return;
@@ -365,9 +525,6 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
 
     socket.on('disconnect', (reason: string) => {
       console.log('Socket disconnected:', reason);
-      videoFrameInFlightRef.current = null;
-      clearVideoFrameWatchdog();
-      videoRetryAfterRef.current = 0;
       setRealtimeFeedback((current) => {
         const metricStale = staleMetricFlags(current);
         return {
@@ -375,7 +532,7 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
           analysisStatus: 'server_error',
           metricStale,
           measurementsStale: Object.values(metricStale).some(Boolean),
-          hint: 'Live analysis connection was interrupted; reconnecting before sending more frames.',
+          hint: 'Browser visual analysis continues; session metrics will sync when the connection returns.',
         };
       });
       if (statusRef.current === 'CONNECTING' || statusRef.current === 'STREAMING' || statusRef.current === 'INTERRUPTED_Q&A') {
@@ -413,9 +570,11 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       attempt,
       payload: { user_id: userId || 'guest', topic: topic.trim() },
     };
-    videoFrameInFlightRef.current = null;
-    clearVideoFrameWatchdog();
-    videoRetryAfterRef.current = 0;
+    visionFallbackRef.current?.reset();
+    visionWorkerRef.current?.postMessage({ type: 'reset' });
+    latestVisualMetricsRef.current = null;
+    lastVisualReportAtRef.current = 0;
+    lastVisualUiUpdateAtRef.current = 0;
     lastFeedbackFrameRef.current = 0;
     isFinishingRef.current = false;
     visualAnalysisStartedAtRef.current = Date.now();
@@ -454,6 +613,13 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
     stopMediaStreaming();
 
     try {
+      if (pendingVisionInferenceRef.current) {
+        await Promise.race([
+          pendingVisionInferenceRef.current,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
+      }
+      await flushVisualMetrics();
       const response = await submitPresentationSession(sessionId);
       if (response.status === 'success') {
         setFinalReport(response.report);
@@ -488,13 +654,12 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
   };
 
   const stopMediaStreaming = () => {
+    visionCaptureActiveRef.current = false;
     if (videoIntervalRef.current) {
-      clearInterval(videoIntervalRef.current);
+      clearTimeout(videoIntervalRef.current);
       videoIntervalRef.current = null;
     }
-    videoFrameInFlightRef.current = null;
-    clearVideoFrameWatchdog();
-    videoRetryAfterRef.current = 0;
+    scheduleVisionFrameRef.current = () => undefined;
     if (audioIntervalRef.current) {
       clearInterval(audioIntervalRef.current);
       audioIntervalRef.current = null;
@@ -529,116 +694,190 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
 
     const sessionActive = status === 'STREAMING' || status === 'INTERRUPTED_Q&A';
     if (sessionActive && sessionId && videoRef.current) {
-      // Keep at most one frame in flight so slow processing cannot queue stale images.
+      visionCaptureActiveRef.current = true;
       const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
+      const context = canvas.getContext('2d', { alpha: false });
+      let active = true;
+      let retryAfter = 0;
+      let localInferenceMs = 100;
 
-      videoIntervalRef.current = setInterval(() => {
-        const video = videoRef.current;
-        if (video && ctx && socketRef.current?.connected && ['STREAMING', 'INTERRUPTED_Q&A'].includes(statusRef.current)) {
-          // Guard: Only capture when camera stream is actively delivering frames with valid dimensions
-          const canSendFrame = videoFrameInFlightRef.current === null && Date.now() >= videoRetryAfterRef.current;
-          if (canSendFrame && !video.paused && !video.ended && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-            let frameId: number | null = null;
-            let requestDispatched = false;
-            try {
-              const scale = Math.min(1, 384 / Math.max(video.videoWidth, video.videoHeight));
-              canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-              canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-              const frameBase64 = canvas.toDataURL('image/jpeg', 0.65);
-              if (!frameBase64.startsWith('data:image/jpeg;base64,') || frameBase64.length < 100) {
-                console.debug('Skipping an empty or unavailable Live Coach video frame.');
-                return;
-              }
+      const scheduleNext = (delay = 150) => {
+        if (!active || !visionCaptureActiveRef.current) return;
+        if (videoIntervalRef.current) clearTimeout(videoIntervalRef.current);
+        videoIntervalRef.current = window.setTimeout(() => {
+          void captureFrame();
+        }, delay);
+      };
+      scheduleVisionFrameRef.current = scheduleNext;
 
-              const capturedFrameId = Math.round(performance.now());
-              frameId = capturedFrameId;
-              videoFrameInFlightRef.current = capturedFrameId;
-              videoFrameWatchdogRef.current = window.setTimeout(() => {
-                if (!releaseVideoFrame(capturedFrameId)) return;
-                console.warn('Live Coach frame timed out waiting for acknowledgement or analysis:', capturedFrameId);
-                videoRetryAfterRef.current = Date.now() + 1000;
-                setRealtimeFeedback((current) => {
-                  const metricStale = staleMetricFlags(current);
-                  return {
-                    ...current,
-                    analysisStatus: current.analysisStatus === 'server_error'
-                      ? 'server_error'
-                      : current.lastFeedbackAt === null ? 'server_error' : 'stale',
-                    measurementsStale: Object.values(metricStale).some(Boolean),
-                    metricStale,
-                    hint: current.lastFeedbackAt === null
-                      ? 'Visual analysis did not respond; retrying with a fresh frame.'
-                      : 'Visual analysis has paused; retaining the last valid measurements as stale.',
-                  };
-                });
-              }, 8000);
-              setRealtimeFeedback((current) => ({
-                ...current,
-                analysisStatus: 'processing',
-                hint: current.lastFeedbackAt === null
-                  ? 'Initializing visual analysis; waiting for landmark measurements.'
-                  : 'Analyzing a fresh frame; retaining the last valid measurements.',
-              }));
-              console.info('Live Coach frame sent:', { frameId: capturedFrameId, width: canvas.width, height: canvas.height });
-              socketRef.current.emit('video_frame', {
-                session_id: sessionId,
-                frame: frameBase64,
-                frame_id: capturedFrameId,
-              }, (ack: any) => {
-                let keepInFlight = false;
-                try {
-                  if (videoFrameInFlightRef.current !== capturedFrameId) return;
-                  if (ack?.dropped === true) {
-                    const retryDelay = Number.isFinite(ack.retry_after_ms) ? ack.retry_after_ms : 750;
-                    videoRetryAfterRef.current = Date.now() + Math.max(250, retryDelay);
-                    const isBusy = ack.reason === 'busy';
-                    setRealtimeFeedback((current) => ({
-                      ...current,
-                      analysisStatus: isBusy ? 'processing' : 'server_error',
-                      hint: typeof ack.message === 'string'
-                        ? ack.message
-                        : isBusy
-                          ? 'The server is finishing a previous frame; retrying shortly.'
-                          : 'The server could not accept this frame; retrying with a fresh one.',
-                    }));
-                    console.warn('Live Coach frame rejected:', { frameId: capturedFrameId, reason: ack.reason });
-                    return;
-                  }
-                  if (ack?.accepted === true) {
-                    keepInFlight = true;
-                    console.info('Live Coach frame acknowledged; waiting for analysis:', capturedFrameId);
-                    return;
-                  }
-                  videoRetryAfterRef.current = Date.now() + 1000;
-                  setRealtimeFeedback((current) => ({
-                    ...current,
-                    analysisStatus: 'server_error',
-                    hint: 'The server acknowledgement was incomplete; retrying with a fresh frame.',
-                  }));
-                  console.warn('Live Coach frame acknowledgement had no accepted status:', capturedFrameId, ack);
-                } finally {
-                  if (!keepInFlight) releaseVideoFrame(capturedFrameId);
-                }
-              });
-              requestDispatched = true;
-            } catch (captureError) {
-              console.warn('Skipping unavailable Live Coach frame:', captureError);
-              videoRetryAfterRef.current = Date.now() + 500;
-              setRealtimeFeedback((current) => ({
-                ...current,
-                analysisStatus: current.lastFeedbackAt === null ? 'initializing' : current.analysisStatus,
-                hint: current.lastFeedbackAt === null
-                  ? 'Waiting for a readable video frame.'
-                  : current.hint,
-              }));
-            } finally {
-              if (!requestDispatched && frameId !== null) releaseVideoFrame(frameId);
-            }
+      const setVisionUnavailable = (message: string) => {
+        setRealtimeFeedback((current) => {
+          const metricStale = staleMetricFlags(current);
+          return {
+            ...current,
+            analysisStatus: 'landmarks_unavailable',
+            hint: message,
+            metricStale,
+            measurementsStale: Object.values(metricStale).some(Boolean),
+          };
+        });
+      };
+
+      const config = {
+        wasmBasePath: new URL('mediapipe/wasm', new URL(import.meta.env.BASE_URL, window.location.href)).toString(),
+        faceModelPath: new URL('models/face_landmarker.task', new URL(import.meta.env.BASE_URL, window.location.href)).toString(),
+        poseModelPath: new URL('models/pose_landmarker_lite.task', new URL(import.meta.env.BASE_URL, window.location.href)).toString(),
+      };
+
+      const initializeRuntime = () => {
+        if (visionInitializedRef.current || visionReadyRef.current || Date.now() < retryAfter) return;
+        visionInitializedRef.current = true;
+        setRealtimeFeedback((current) => ({
+          ...current,
+          analysisStatus: 'initializing',
+          hint: 'Loading local browser visual models.',
+        }));
+
+        if (typeof Worker !== 'undefined' && !visionWorkerDisabledRef.current) {
+          try {
+            const worker = new Worker(new URL('../workers/liveVision.worker.ts', import.meta.url), { type: 'module' });
+            visionWorkerRef.current = worker;
+            worker.onmessage = (event: MessageEvent<LiveVisionWorkerMessage>) =>
+              workerMessageHandlerRef.current(event.data);
+            worker.onerror = (event) => {
+              event.preventDefault();
+              worker.terminate();
+              if (visionWorkerRef.current === worker) visionWorkerRef.current = null;
+              visionWorkerDisabledRef.current = true;
+              visionReadyRef.current = false;
+              visionInitializedRef.current = false;
+              finishVisionRequest();
+              setVisionUnavailable('Browser visual worker stopped unexpectedly; retrying model initialization.');
+              retryAfter = Date.now() + 1000;
+              scheduleNext(1000);
+            };
+            worker.postMessage({ type: 'initialize', config });
+            visionWatchdogRef.current = window.setTimeout(() => {
+              if (visionWorkerRef.current !== worker || visionReadyRef.current) return;
+              worker.terminate();
+              visionWorkerRef.current = null;
+              visionWorkerDisabledRef.current = true;
+              visionInitializedRef.current = false;
+              setVisionUnavailable('Browser visual models did not initialize; retrying with local assets.');
+              retryAfter = Date.now() + 2000;
+              scheduleNext(2000);
+            }, 30000);
+            return;
+          } catch (workerCreationError) {
+            visionWorkerRef.current?.terminate();
+            visionWorkerRef.current = null;
+            visionWorkerDisabledRef.current = true;
+            console.warn('Live Coach worker unavailable; using browser-main-thread inference.', workerCreationError);
           }
         }
-      }, 500); // Cap frame submission at 2 fps for constrained inference workers.
+
+        void import('../services/liveVision').then(async ({ createLiveVisionAnalyzer }) => {
+          const runtime = await createLiveVisionAnalyzer(config);
+          if (!active || !visionCaptureActiveRef.current) {
+            runtime.analyzer.close();
+            visionInitializedRef.current = false;
+            return;
+          }
+          visionFallbackRef.current = runtime.analyzer;
+          visionReadyRef.current = true;
+          setRealtimeFeedback((current) => ({
+            ...current,
+            analysisStatus: 'initializing',
+            hint: runtime.readiness.warning
+              ? `Browser analysis is ready with a detector unavailable: ${runtime.readiness.warning}`
+              : 'Browser visual models are ready; waiting for a valid camera frame.',
+          }));
+          scheduleNext(0);
+        }).catch((error: unknown) => {
+          visionInitializedRef.current = false;
+          retryAfter = Date.now() + 3000;
+          setVisionUnavailable(`Browser visual models could not load: ${error instanceof Error ? error.message : String(error)}`);
+          scheduleNext(3000);
+        });
+      };
+      const captureFrame = async () => {
+        if (!active || !visionCaptureActiveRef.current) return;
+        const video = videoRef.current;
+        if (!video || !context || video.paused || video.ended || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+          scheduleNext(200);
+          return;
+        }
+        if (!visionReadyRef.current) {
+          initializeRuntime();
+          scheduleNext(250);
+          return;
+        }
+        if (visionInFlightRef.current) {
+          scheduleNext(50);
+          return;
+        }
+
+        let frame: ImageBitmap | null = null;
+        try {
+          const scale = Math.min(1, 480 / Math.max(video.videoWidth, video.videoHeight));
+          canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+          canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+          context.drawImage(video, 0, 0, canvas.width, canvas.height);
+          frame = await createImageBitmap(canvas);
+          if (!active || !visionCaptureActiveRef.current) {
+            frame.close();
+            return;
+          }
+
+          const requestId = ++visionRequestIdRef.current;
+          const timestamp = performance.now();
+          visionInFlightRef.current = true;
+          visionRequestSessionRef.current = sessionIdRef.current;
+          let resolvePending!: () => void;
+          pendingVisionInferenceRef.current = new Promise<void>((resolve) => {
+            resolvePending = resolve;
+          });
+          resolvePendingVisionRef.current = resolvePending;
+          const worker = visionWorkerRef.current;
+
+          if (worker) {
+            worker.postMessage({ type: 'frame', requestId, timestamp, frame }, [frame]);
+            frame = null;
+            visionWatchdogRef.current = window.setTimeout(() => {
+              if (visionRequestIdRef.current !== requestId || !visionInFlightRef.current) return;
+              worker.terminate();
+              if (visionWorkerRef.current === worker) visionWorkerRef.current = null;
+              visionReadyRef.current = false;
+              visionInitializedRef.current = false;
+              finishVisionRequest();
+              setVisionUnavailable('Browser landmark inference stalled; the worker was restarted safely.');
+              retryAfter = Date.now() + 1000;
+              scheduleNext(1000);
+            }, 5000);
+            return;
+          }
+
+          const fallback = visionFallbackRef.current;
+          if (!fallback) throw new Error('Browser landmark models are not initialized.');
+          const startedAt = performance.now();
+          const result = fallback.process(frame, timestamp);
+          localInferenceMs = performance.now() - startedAt;
+          frame.close();
+          frame = null;
+          finishVisionRequest();
+          browserVisionHandlerRef.current(result);
+          const targetPeriod = Math.max(100, Math.min(200, localInferenceMs * 1.5));
+          scheduleNext(Math.max(0, targetPeriod - localInferenceMs));
+        } catch (error) {
+          frame?.close();
+          finishVisionRequest();
+          setVisionUnavailable(`Browser frame analysis failed: ${error instanceof Error ? error.message : String(error)}`);
+          scheduleNext(500);
+        }
+      };
+
+      initializeRuntime();
+      scheduleNext(0);
 
       // Uploaded recordings are analyzed visually and do not request live microphone access.
       if (videoOnly || !micEnabled) {
@@ -798,11 +1037,13 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
 
     return () => {
       audioActive = false;
+      visionCaptureActiveRef.current = false;
       if (localMicrophoneAcquisition) releaseMicrophoneAcquisition(localMicrophoneAcquisition);
       if (videoIntervalRef.current) {
-        clearInterval(videoIntervalRef.current);
+        clearTimeout(videoIntervalRef.current);
         videoIntervalRef.current = null;
       }
+      scheduleVisionFrameRef.current = () => undefined;
       if (audioRmsIntervalRef.current) {
         clearInterval(audioRmsIntervalRef.current);
         audioRmsIntervalRef.current = null;
@@ -863,6 +1104,17 @@ export const useLiveSession = ({ userId, videoRef, videoOnly = false }: UseLiveS
       clearSessionStartTimer();
       pendingStartRef.current = null;
       stopMediaStreaming();
+      if (visionWatchdogRef.current) {
+        clearTimeout(visionWatchdogRef.current);
+        visionWatchdogRef.current = null;
+      }
+      visionWorkerRef.current?.terminate();
+      visionWorkerRef.current = null;
+      visionFallbackRef.current?.close();
+      visionFallbackRef.current = null;
+      visionReadyRef.current = false;
+      visionInitializedRef.current = false;
+      finishVisionRequest();
       if (socketRef.current) {
         if (sessionIdRef.current) {
           socketRef.current.emit('stop_session', { session_id: sessionIdRef.current });
